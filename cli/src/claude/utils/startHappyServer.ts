@@ -20,6 +20,8 @@ import {
     registerGeneratedImage,
 } from "@/modules/common/generatedImages";
 import type { InlineMediaSource } from "@/modules/common/inlineMediaSource";
+import type { AgentMessage } from '@/agent/types';
+import { convertAgentMessage } from '@/agent/messageConverter';
 import { DISPLAY_IMAGE_TOOL_DESCRIPTION, DISPLAY_MEDIA_TOOL_DESCRIPTION, DISPLAY_VIDEO_TOOL_DESCRIPTION } from "@/modules/common/displayToolDescriptions";
 import { CHANGE_TITLE_TOOL_DESCRIPTION } from "@/modules/common/titleInstruction";
 import { resolveSkill } from "@/modules/common/skills";
@@ -75,6 +77,14 @@ export type HapiMcpToolName =
     | 'session_waiting'
     | 'skill_lookup';
 
+/** A successful, registered MCP display. Never reconstruct this from transcript text. */
+export type HapiDisplayedMedia = {
+    toolName: 'display_image' | 'display_video' | 'display_media';
+    path: string;
+    title?: string;
+    message: Extract<AgentMessage, { type: 'generated_image' }>;
+};
+
 type StartHappyServerOptions = {
     /**
      * When true (default), change_title writes metadata.name (web rename
@@ -96,6 +106,8 @@ type StartHappyServerOptions = {
      */
     syncLinkPrOnRequest?: boolean;
     onChangeTitle?: (title: string) => void;
+    /** Return true when the launcher takes responsibility for ordered delivery. */
+    deferDisplayMedia?: (media: HapiDisplayedMedia) => boolean;
     /**
      * Session project cwd for resolving relative `spawn_peer` directories.
      * Prefer the launcher's effective cwd (including Codex `--cd` overrides).
@@ -173,7 +185,8 @@ function createHapiMcpServer(
     skillLookup: StartHappyServerOptions['skillLookup'],
     workingDirectory: string | undefined,
     enabledTools: ReadonlySet<HapiMcpToolName>,
-    onChangeTitle?: StartHappyServerOptions['onChangeTitle']
+    onChangeTitle?: StartHappyServerOptions['onChangeTitle'],
+    deferDisplayMedia?: StartHappyServerOptions['deferDisplayMedia']
 ): {
     mcp: McpServer
     setLinkPrVisible?: (enabled: boolean) => void
@@ -347,14 +360,16 @@ function createHapiMcpServer(
             toolName,
         };
 
-        client.sendAgentMessage({
-            type: 'generated-image',
+        const message: HapiDisplayedMedia['message'] = {
+            type: 'generated_image',
             imageId: media.id,
             fileName: media.fileName,
             mimeType: media.mimeType,
-            id: randomUUID(),
             source,
-        });
+        };
+        if (!deferDisplayMedia?.({ toolName, path: args.path, title: args.title, message })) {
+            client.sendAgentMessage(convertAgentMessage(message));
+        }
 
         return media;
     }
@@ -908,7 +923,8 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
             options.skillLookup,
             options.workingDirectory,
             enabledTools,
-            options.onChangeTitle
+            options.onChangeTitle,
+            options.deferDisplayMedia
         );
         if (setLinkPrVisible) {
             linkPrVisibilitySyncers.add(setLinkPrVisible);

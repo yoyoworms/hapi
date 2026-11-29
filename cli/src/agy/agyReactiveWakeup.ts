@@ -2,7 +2,8 @@ import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentMessage } from '@/agent/types';
-import { AGY_BACKGROUND_COMMAND_RESULT } from './agyToolCards';
+import { AGY_BACKGROUND_COMMAND_RESULT, mapAgyToolCall } from './agyToolCards';
+import type { HapiDisplayedMedia } from '@/claude/utils/startHappyServer';
 
 type UsageMessage = Extract<AgentMessage, { type: 'usage' }>;
 
@@ -409,6 +410,11 @@ export function inspectAgyReactiveSteps(
 
     if (lastPlannerIdx > lastSystemIdx) {
         const planner = reactiveSteps[lastPlannerIdx]!;
+        if (planner.status === 'ERROR' && lastPlannerIdx === reactiveSteps.length - 1) {
+            return idleForMs >= timings.settleMs
+                ? { state: 'completed', steps: reactiveSteps, latestStepIndex: last.step_index }
+                : { state: 'running', latestStepIndex: last.step_index };
+        }
         if (planner.status === 'DONE') {
             const toolCalls = Array.isArray(planner.tool_calls) ? planner.tool_calls : [];
             if (toolCalls.length === 0 && lastPlannerIdx === reactiveSteps.length - 1) {
@@ -443,9 +449,7 @@ export function inspectAgyReactiveSteps(
                         return { state: 'parked_on_tool', latestStepIndex: last.step_index };
                     }
                 } else if (
-                    toolCalls.some((call) => AGY_TURN_TERMINATING_TOOLS.has(call.name))
-                    && trailingActions.length === toolCalls.length
-                    && toolCalls.every((call, idx) => isCompletedOrBackgroundedBatchAction(call, trailingActions[idx]))
+                    isAgyTerminalToolBatch(planner, trailingActions)
                     && last === trailingActions[toolCalls.length - 1]
                 ) {
                     if (idleForMs >= timings.settleMs) {
@@ -489,6 +493,15 @@ function isCompletedOrBackgroundedBatchAction(
         && action.status === 'RUNNING'
         && Boolean(extractAgyBackgroundTaskId(action.content))
     );
+}
+
+/** Native turn-ending tools do not produce a subsequent no-tool planner response. */
+export function isAgyTerminalToolBatch(planner: AgyTranscriptStep, actions: AgyTranscriptStep[]): boolean {
+    const calls = planner.tool_calls ?? [];
+    return planner.status === 'DONE'
+        && calls.some((call) => AGY_TURN_TERMINATING_TOOLS.has(call.name))
+        && actions.length === calls.length
+        && calls.every((call, index) => isCompletedOrBackgroundedBatchAction(call, actions[index]));
 }
 
 /**
@@ -587,14 +600,16 @@ export function advanceAgyTurnTranscriptCursor(
     const isTerminalPlanner = (step: AgyTranscriptStep): boolean =>
         step.source === 'MODEL'
         && step.type === 'PLANNER_RESPONSE'
-        && step.status === 'DONE'
-        && (!Array.isArray(step.tool_calls) || step.tool_calls.length === 0);
+        && (step.status === 'ERROR'
+            || (step.status === 'DONE' && (!Array.isArray(step.tool_calls) || step.tool_calls.length === 0)));
 
     const terminalTurnEndIndex = (plannerIdx: number): number | null => {
         const step = stepsAfterStart[plannerIdx]!;
-        if (step.source !== 'MODEL' || step.type !== 'PLANNER_RESPONSE' || step.status !== 'DONE') {
+        if (step.source !== 'MODEL' || step.type !== 'PLANNER_RESPONSE') {
             return null;
         }
+        if (step.status === 'ERROR') return plannerIdx;
+        if (step.status !== 'DONE') return null;
         const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
         if (toolCalls.length === 0) return plannerIdx;
         if (!toolCalls.some((call) => AGY_TURN_TERMINATING_TOOLS.has(call.name))) {
@@ -602,12 +617,7 @@ export function advanceAgyTurnTranscriptCursor(
         }
         const endIdx = plannerIdx + toolCalls.length;
         if (endIdx >= stepsAfterStart.length) return null;
-        for (let k = plannerIdx + 1; k <= endIdx; k += 1) {
-            const call = toolCalls[k - plannerIdx - 1]!;
-            const action = stepsAfterStart[k]!;
-            if (!isCompletedOrBackgroundedBatchAction(call, action)) return null;
-        }
-        return endIdx;
+        return isAgyTerminalToolBatch(step, stepsAfterStart.slice(plannerIdx + 1, endIdx + 1)) ? endIdx : null;
     };
 
     let lastUserInputIdx = -1;
@@ -622,7 +632,8 @@ export function advanceAgyTurnTranscriptCursor(
     if (lastUserInputIdx >= 0) {
         for (let i = 0; i <= lastUserInputIdx; i += 1) {
             const step = stepsAfterStart[i]!;
-            if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE' && step.status === 'DONE') {
+            if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE'
+                && (step.status === 'DONE' || step.status === 'ERROR')) {
                 const text = step.content?.trim();
                 if (text) {
                     const available = remainingTexts.get(text) ?? 0;
@@ -647,7 +658,7 @@ export function advanceAgyTurnTranscriptCursor(
             for (let j = i + 1; j < stepsAfterStart.length; j += 1) {
                 const ahead = stepsAfterStart[j]!;
                 if (ahead.source === 'MODEL' && ahead.type === 'PLANNER_RESPONSE') {
-                    if (ahead.status !== 'DONE') {
+                    if (ahead.status !== 'DONE' && ahead.status !== 'ERROR') {
                         unstreamed = true;
                         break;
                     }
@@ -675,7 +686,8 @@ export function advanceAgyTurnTranscriptCursor(
             continue;
         }
 
-        if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE' && step.status === 'DONE') {
+        if (step.source === 'MODEL' && step.type === 'PLANNER_RESPONSE'
+            && (step.status === 'DONE' || step.status === 'ERROR')) {
             const text = step.content?.trim();
             if (text) {
                 const available = remainingTexts.get(text) ?? 0;
@@ -710,7 +722,7 @@ function parseCompletedBackgroundTask(
     const pattern = new RegExp(
         `Task id "(${escapedSession}\\/task-\\d+)" finished with result:\\n([\\s\\S]*?)(?:\\nLog: file:\\/\\/\\/[^\\n]*)?\\s*<\\/SYSTEM_MESSAGE>`
     );
-    const match = systemMessageContent.match(pattern);
+    const match = systemMessageContent.replace(/\r\n/g, '\n').match(pattern);
     if (!match) return null;
     const taskId = match[1]!;
     const body = match[2]!.trimEnd();
@@ -1023,7 +1035,8 @@ function buildGenericToolOutput(
 export function convertAgyReactiveSteps(
     sessionId: string,
     steps: AgyTranscriptStep[],
-    openBackgroundCommands: AgyOpenBackgroundCommand[]
+    openBackgroundCommands: AgyOpenBackgroundCommand[],
+    pendingMedia: HapiDisplayedMedia[] = []
 ): {
     messages: AgentMessage[];
     usage: UsageMessage | null;
@@ -1096,7 +1109,10 @@ export function convertAgyReactiveSteps(
 
         const content = step.content?.trim();
         if (content) {
-            messages.push({ type: 'text', text: step.content! });
+            // Native transcript tailing and reactive replay can observe the
+            // same background response. Share a stable origin id so the
+            // launcher can publish it only once across both paths.
+            messages.push({ type: 'text', text: step.content!, id: `agy-background:${sessionId}:${step.step_index}` });
         }
 
         const toolCalls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
@@ -1133,7 +1149,7 @@ export function convertAgyReactiveSteps(
             if (backgroundTaskId && openBackgroundCommands.some((entry) => entry.taskId === backgroundTaskId)) {
                 continue;
             }
-            messages.push({
+            const toolCall: Extract<AgentMessage, { type: 'tool_call' }> = {
                 type: 'tool_call',
                 id,
                 name: call.name,
@@ -1142,7 +1158,8 @@ export function convertAgyReactiveSteps(
                 title: call.name,
                 nativeName: call.name,
                 nativeArgs: decodedArgs
-            });
+            };
+            messages.push(toolCall);
             if (action) {
                 messages.push({
                     type: 'tool_result',
@@ -1150,6 +1167,21 @@ export function convertAgyReactiveSteps(
                     output: resultInfo.output,
                     status: resultInfo.status
                 });
+                // Only replay media actually registered by this session's MCP
+                // server. A success string or arbitrary path is not a media ID.
+                // Consume each reference once, after its matching tool result.
+                const canonicalCall = mapAgyToolCall(toolCall);
+                const input = canonicalCall.input as Record<string, unknown>;
+                const mediaIndex = resultInfo.status === 'completed'
+                    ? pendingMedia.findIndex((media) =>
+                        canonicalCall.name === `mcp__hapi__${media.toolName}`
+                        && input.path === media.path
+                        && input.title === media.title
+                    )
+                    : -1;
+                if (mediaIndex >= 0) {
+                    messages.push(pendingMedia.splice(mediaIndex, 1)[0]!.message);
+                }
                 if (resultInfo.backgrounded) {
                     const commandLine = typeof decodedArgs.CommandLine === 'string'
                         ? decodedArgs.CommandLine

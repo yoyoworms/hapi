@@ -13,6 +13,7 @@ import { GenerationClock } from '@/agent/generationClock';
 import { createAcpSessionTitleSync, registerAcpSessionTitleSync, type AcpSessionTitleController } from '@/agent/acpSessionTitle';
 import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, McpServerStdio, PermissionRequest, PromptContent } from '@/agent/types';
 import { formatAcpImageEchoToken, type AcpAvailableCommand, type AcpSdkBackend } from '@/agent/backends/acp';
+import type { HapiDisplayedMedia } from '@/claude/utils/startHappyServer';
 import { isAcpIndeterminateError } from '@/agent/backends/acp/AcpStdioTransport';
 import { buildHapiMcpBridge, type HapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
 import { AcpPermissionHandler } from '@/modules/common/permission/AcpPermissionHandler';
@@ -41,14 +42,18 @@ import {
     defaultAgyBrainDir,
     extractAgyBackgroundTaskIds,
     inspectAgyReactiveSteps,
+    isAgyTerminalToolBatch,
     inspectSyntheticBackgroundCommandMatch,
     readAgyTranscriptStepsAfter,
     readLatestAgyTranscriptStepIndex,
     resolveAgyBackgroundTaskIds,
     supportsAgyLiveIdleWakeups,
     type AgyOpenBackgroundCommand,
-    type AgyReactiveTimingConfig
+    type AgyReactiveTimingConfig,
+    type AgyTranscriptStep
 } from './agyReactiveWakeup';
+import { AgyBackgroundTranscript, agyBackgroundTranscriptPath, type AgyBackgroundEntry } from './agyBackgroundTranscript';
+import { sendAgyTranscriptEntry } from './legacyStreamJson/agyTranscript';
 import type { AgyMode, PermissionMode } from './types';
 import { createAgyAcpBackend } from './utils/agyAcpBackend';
 import { buildAgyPromptContent } from './utils/agyPromptContent';
@@ -78,6 +83,7 @@ const REACTIVE_SETTLE_MS = 250;
 const REACTIVE_TOOL_PARK_MS = 1_500;
 const REACTIVE_SLOW_TOOL_PARK_MS = 10_000;
 const REACTIVE_MAX_IDLE_MS = 10 * 60_000;
+const BACKGROUND_TEXT_DEDUPE_LIMIT = 4096;
 
 /** `always-proceed` stays in agy's default mode; HAPI answers its requests. */
 export function agyAcpModeForPermission(mode: PermissionMode | undefined): string {
@@ -376,6 +382,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         streamedTextCounts: Map<string, number>;
     } | null = null;
     private reactiveWakeupAbort: AbortController | null = null;
+    private readonly reactiveMedia: HapiDisplayedMedia[] = [];
     private lastTurnMode: AgyMode | null = null;
     private lastSessionModeSnapshot: {
         permissionMode: PermissionMode | undefined;
@@ -403,6 +410,17 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private hasReceivedAvailableCommands = false;
     private cachedAvailableCommands: AcpAvailableCommand[] = [];
     private readonly availableCommandsWaiters: Array<() => void> = [];
+    private backgroundTranscript: AgyBackgroundTranscript | null = null;
+    private backgroundThinking = false;
+    private backgroundSettledStepIndex = -1;
+    private backgroundActivityStepIndex = -1;
+    private backgroundPlanner: AgyTranscriptStep | null = null;
+    private backgroundActions: AgyTranscriptStep[] = [];
+    // AGY replays native background replies before echoing the next prompt.
+    // Only suppress this prefix, never a new answer repeating the same words.
+    private backgroundReplayTexts: string[] = [];
+    private readonly emittedBackgroundTextIds = new Set<string>();
+    private readonly backgroundOptions: { brainDir?: string; pollIntervalMs?: number };
 
     constructor(session: AgySession, opts: {
         createBackend?: () => AcpSdkBackend;
@@ -416,6 +434,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         reactiveToolParkMs?: number;
         reactiveSlowToolParkMs?: number;
         reactiveMaxIdleMs?: number;
+        backgroundTranscript?: { brainDir?: string; pollIntervalMs?: number };
     } = {}) {
         super(process.env.DEBUG ? session.logPath : undefined);
         this.session = session;
@@ -432,6 +451,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             slowToolParkMs: opts.reactiveSlowToolParkMs ?? REACTIVE_SLOW_TOOL_PARK_MS,
             maxIdleMs: opts.reactiveMaxIdleMs ?? REACTIVE_MAX_IDLE_MS
         };
+        this.backgroundOptions = opts.backgroundTranscript ?? {};
         this.session.setKillHandler(() => this.handleKill());
     }
 
@@ -469,6 +489,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.titleSync = titleSync;
         const { server: happyServer, mcpServers } = await this.buildMcpBridge(session.client, {
             onChangeTitle: () => titleSync.markManualTitle(),
+            deferDisplayMedia: (media) => {
+                if (this.turn || this.shouldExit) return false;
+                if (!this.reactiveWakeupAbort && !this.hasPendingReactiveWakeup()) return false;
+                this.reactiveMedia.push(media);
+                return true;
+            },
             workingDirectory: session.path,
             skillLookup: { workingDirectory: session.path, flavor: 'agy' },
             enabledTools: AGY_SAFE_HAPI_MCP_TOOLS
@@ -521,6 +547,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private syncTranscriptCursor(): void {
         const acpSessionId = this.acpSessionId;
         if (!acpSessionId) return;
+        this.reconcileBackgroundTaskCompletions();
         this.reconcileRetainedAmbiguousCompletions(null);
         this.advanceCursorFromLastTurnState();
         this.lastTurnTranscriptState = null;
@@ -847,7 +874,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 );
 
                 if (inspection.state === 'none') {
-                    session.onThinkingChange(false);
+                    session.onThinkingChange(this.backgroundThinking);
                     return;
                 }
 
@@ -860,6 +887,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
 
                 if (inspection.state === 'completed') {
+                    this.settleBackgroundThinkingThrough(inspection.latestStepIndex);
                     this.pausedWakeupStepIndex = null;
                     this.lastTranscriptStepIndex = Math.max(this.lastTranscriptStepIndex, inspection.latestStepIndex);
                     const wakeupFirstStepIndex = inspection.steps[0]?.step_index;
@@ -880,16 +908,21 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                         this.backgroundCommands.filter((e) => e.synthetic).map((e) => [e.callId, e.taskId] as const)
                     );
                     const tracked = live ? [...this.backgroundCommands] : this.backgroundCommands;
-                    const converted = convertAgyReactiveSteps(acpSessionId, inspection.steps, tracked);
+                    const converted = convertAgyReactiveSteps(acpSessionId, inspection.steps, tracked, this.reactiveMedia);
                     if (live) this.backgroundCommands.splice(0, Infinity, ...this.backgroundCommands.filter((entry) => tracked.includes(entry)));
                     if (!this.backgroundCommands.some((entry) => entry.synthetic)) {
                         this.retainedAmbiguousCompletions.length = 0;
                     }
                     if (!live) await this.advanceBackendCursor();
                     for (const msg of converted.messages) {
-                        // Live mode forwards only the end of a card the transcript rendered.
-                        if (!live || (msg.type === 'tool_result' && renderedFromTranscript.has(msg.id))) {
-                            if (live && msg.type === 'tool_result') this.noteSettledFromTranscript(renderedFromTranscript.get(msg.id));
+                        // Modern agy streams text and tool cards over ACP. Replay only
+                        // registered MCP displays and completions of transcript-owned cards.
+                        if (live && msg.type !== 'generated_image'
+                            && (msg.type !== 'tool_result' || !renderedFromTranscript.has(msg.id))) continue;
+                        if (live && msg.type === 'tool_result') this.noteSettledFromTranscript(renderedFromTranscript.get(msg.id));
+                        if (msg.type === 'text' && msg.id?.startsWith(`agy-background:${acpSessionId}:`)) {
+                            this.forwardBackgroundText(msg);
+                        } else {
                             this.forwardAgentMessage(this.showQuestionCard(msg));
                         }
                     }
@@ -903,8 +936,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                             agyRoundSummary(converted.usage, converted.durationMs, this.currentModelId, null, wakeupNumTurns)
                         );
                     }
-                    session.onThinkingChange(false);
-                    if (session.queue.size() === 0 && !this.shouldExit) {
+                    session.onThinkingChange(this.backgroundThinking);
+                    if (!this.backgroundThinking && session.queue.size() === 0 && !this.shouldExit) {
                         session.sendSessionEvent({ type: 'ready' });
                     }
                     return;
@@ -915,8 +948,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     // late output under the same `SYSTEM_MESSAGE` still wakes HAPI.
                     this.pausedWakeupStepIndex = inspection.latestStepIndex;
                     if (this.usesLiveWakeupRendering()) await this.backend?.flushPendingMessageBuffers();
-                    session.onThinkingChange(false);
-                    if (session.queue.size() === 0 && !this.shouldExit) {
+                    this.settleBackgroundThinkingThrough(inspection.latestStepIndex);
+                    session.onThinkingChange(this.backgroundThinking);
+                    if (!this.backgroundThinking && session.queue.size() === 0 && !this.shouldExit) {
                         session.sendSessionEvent({ type: 'ready' });
                     }
                     return;
@@ -940,6 +974,9 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 await this.waitWakeupTick(acpSessionId, pollIntervalMs, abortController.signal);
             }
         } finally {
+            // Aborts, queued user input, parked tools and incomplete transcripts
+            // must still deliver successful MCP displays that were deferred.
+            this.flushReactiveMedia();
             if (this.reactiveWakeupAbort === abortController) {
                 this.reactiveWakeupAbort = null;
             }
@@ -1109,18 +1146,32 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 }
             );
             backend.onFormElicitation((request) => this.handleQuestion(request));
+            const transcriptPath = agyBackgroundTranscriptPath(acpSessionId, this.backgroundOptions.brainDir);
+            if (transcriptPath && !this.shouldExit) {
+                const transcript = new AgyBackgroundTranscript(transcriptPath, (entries) => {
+                    if (this.backgroundTranscript === transcript && this.backend === backend && !this.shouldExit) {
+                        this.handleBackgroundEntries(entries);
+                    }
+                }, this.backgroundOptions.pollIntervalMs);
+                this.backgroundTranscript = transcript;
+                await transcript.start();
+            }
             void backend.refreshSessionInfo(acpSessionId, session.path);
         } catch (error) {
             // A half-started process must not serve later turns; the next turn
             // starts agy again and resumes the previous conversation.
             this.backendLost = true;
-            if (this.backend === backend) this.backend = null;
+            if (this.backend === backend) {
+                this.stopBackgroundTranscript();
+                this.backend = null;
+            }
             await this.retireBackend(backend);
             throw error;
         }
     }
 
     private async relaunchBackend(): Promise<void> {
+        this.stopBackgroundTranscript();
         const previous = this.backend;
         this.backend = null;
         this.handlerOwnerTurn = null;
@@ -1132,6 +1183,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     /** Stops a backend for good: late permission requests are cancelled, not approved. */
     private async retireBackend(backend: AcpSdkBackend): Promise<void> {
         backend.setAvailableCommandsUpdateListener?.(null);
+        if (this.backend === backend) this.stopBackgroundTranscript();
         backend.onPermissionRequest((request) => {
             void backend.respondToPermission(request.sessionId, request, { outcome: 'cancelled' });
         });
@@ -1180,6 +1232,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         localIds: string[],
         opts: { internalWakeup?: boolean; replayAfterStepIndex?: number } = {}
     ): Promise<void> {
+        this.flushReactiveMedia();
         const internalWakeup = opts.internalWakeup === true;
         const swarmBoardCommand = !internalWakeup ? parseAgySwarmBoardCommand(message) : null;
         const session = this.session;
@@ -1348,6 +1401,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 return;
             }
             if (!live) await beginWindow();
+            await this.backgroundTranscript?.beginTurn();
+            this.backgroundThinking = false;
+            this.backgroundPlanner = null;
+            this.backgroundActions = [];
+            if (turn.aborted || this.shouldExit) {
+                restoreIfUserTurn();
+                return;
+            }
             if (!internalWakeup) {
                 this.messageBuffer.addMessage(message, 'user');
             }
@@ -1365,6 +1426,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                             if (!turn.aborted) turn.acknowledge();
                         },
                         onAnswered: () => {
+                            this.backgroundTranscript?.checkpoint();
                             turn.answeredAt = Date.now();
                             turn.answerMain();
                         }
@@ -1411,7 +1473,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 else steer.hold();
             }
             turn.answerMain();
-            if (this.turn === turn) this.turn = null;
             session.client.updateAgentState((state) => ({ ...state, steeringActive: false }));
             this.turnPermissionMode = undefined;
             // agy's usage adds up every model call of a request, so it is not a
@@ -1426,9 +1487,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 const generationMs = turn.generation.generationMs(turn.sentAt, turn.answeredAt);
                 session.sendAgentMessage(agyRoundSummary(turn.usage, durationMs, this.currentModelId, generationMs, turn.numTurns ?? turn.transcriptNumTurns ?? null));
             }
-            session.onThinkingChange(false);
             await this.permissionHandler?.cancelAll('Prompt finished');
-            if (session.queue.size() === 0 && !this.shouldExit) {
+            if (endedCleanly) await this.backgroundTranscript?.endTurn();
+            else this.backgroundTranscript?.suppress();
+            if (this.turn === turn) this.turn = null;
+            session.onThinkingChange(this.backgroundThinking);
+            if (!this.backgroundThinking && session.queue.size() === 0 && !this.shouldExit) {
                 session.sendSessionEvent({ type: 'ready' });
             }
         }
@@ -1436,8 +1500,8 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
 
     /**
      * agy sends nothing more for a command it moved to the background: its
-     * completion arrives inside a later prompt's stream. Until then the card
-     * would spin, so it shows the command as running in the background; the
+     * completion is picked up from its native log (or a later prompt). Until
+     * then the card would spin, so it shows it as running in the background; the
      * real result replaces this one when it comes.
      */
     private closeBackgroundCommands(turn: AgyTurn, turnStartStepIndex: number, idle = false, internal = false): void {
@@ -1489,6 +1553,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         }
         if (openIds.length > 0) this.emitBackgroundTasksSnapshot();
         turn.openCommands.clear();
+        this.reconcileBackgroundTaskCompletions();
     }
 
     /**
@@ -1704,6 +1769,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         steerCounted = true;
         turn.steerAnswers.push(steer.answered.then(() => {
             if (this.turn === turn) {
+                this.backgroundTranscript?.checkpoint();
                 turn.answeredAt = Date.now();
             }
         }));
@@ -1773,6 +1839,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (echoed && prompt.text.startsWith(echoed)) {
                 prompt.echo = echoed;
                 prompt.done = echoed === prompt.text;
+                this.backgroundReplayTexts = [];
                 return;
             }
         }
@@ -2002,6 +2069,21 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     private handleTurnUpdate(turn: AgyTurn, message: AgentMessage): void {
+        const foreground = this.turn === turn;
+        if (foreground && message.type === 'text' && !turn.promptEcho.done && this.backgroundReplayTexts.length) {
+            let text = message.text;
+            let count = 0;
+            for (const replay of this.backgroundReplayTexts) {
+                if (replay.startsWith(text) && text !== replay) return;
+                if (!text.startsWith(replay)) break;
+                text = text.slice(replay.length);
+                count += 1;
+            }
+            if (!message.live) this.backgroundReplayTexts.splice(0, count);
+            if (!text.trim()) return;
+            message = { ...message, text };
+        }
+        if (foreground) this.backgroundTranscript?.observe(message);
         switch (message.type) {
             case 'usage':
                 turn.usage = addAgyUsage(turn.usage, message);
@@ -2064,9 +2146,10 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         const permissionHandler = this.permissionHandler;
         // Not shown to the user, so not declined by them either.
         if (!form || !permissionHandler) return { action: 'cancel' };
-        // Only a live turn can be asked on: after Stop, or once that turn has
-        // ended, nothing would settle the card.
-        if (!this.turn || this.turn.aborted || this.shouldExit) return { action: 'cancel' };
+        // A native background task may ask after the ACP prompt ended. Stop
+        // suppresses that path so a late question cannot reopen a card.
+        if (this.shouldExit || this.turn?.aborted
+            || (!this.turn && !this.backgroundTranscript?.canReceiveBackground)) return { action: 'cancel' };
         // Shown on agy's tool call card (toolCallId). The request id is the
         // backend's id for this question, unless that id was already used.
         const preferredId = request.requestId ?? form.toolCallId;
@@ -2156,6 +2239,26 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.emitBackgroundTasksSnapshot();
     }
 
+    /** Consume native completion notices even when a new prompt skips the idle wakeup. */
+    private reconcileBackgroundTaskCompletions(steps?: AgyTranscriptStep[]): void {
+        const sessionId = this.acpSessionId;
+        if (!sessionId || this.backgroundCommands.length === 0) return;
+        resolveAgyBackgroundTaskIds(this.brainDir, sessionId, this.backgroundCommands);
+        if (!steps) {
+            // A foreground turn can advance the text cursor past a completion.
+            // Command origins remain stable until their own task is settled.
+            const afterStepIndex = Math.min(this.lastTranscriptStepIndex, ...this.backgroundCommands.map(
+                (entry) => entry.afterStepIndex ?? ((entry.stepIndex ?? this.lastTranscriptStepIndex + 1) - 1)
+            ));
+            steps = readAgyTranscriptStepsAfter(this.brainDir, sessionId, afterStepIndex);
+        }
+        const notices = steps.filter((step) => step.source === 'SYSTEM'
+            && step.type === 'SYSTEM_MESSAGE' && step.status === 'DONE');
+        const converted = convertAgyReactiveSteps(sessionId, notices, this.backgroundCommands);
+        for (const message of converted.messages) this.forwardAgentMessage(message);
+        this.retireSettledBackgroundTasks();
+    }
+
     /** Drops indicator entries whose command the transcript state already settled. */
     private retireSettledBackgroundTasks(): void {
         let changed = false;
@@ -2193,6 +2296,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         if (this.activeBgTasks.size === 0 && this.lastBgSnapshotIds.length === 0) return;
         this.activeBgTasks.clear();
         this.emitBackgroundTasksSnapshot();
+    }
+
+    private flushReactiveMedia(): void {
+        for (const media of this.reactiveMedia.splice(0)) {
+            this.forwardAgentMessage(media.message);
+        }
     }
 
     private forwardAgentMessage(message: AgentMessage): void {
@@ -2248,13 +2357,129 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.messageBuffer.addMessage(message, 'status');
     }
 
+    private settleBackgroundThinkingThrough(stepIndex: number): void {
+        this.backgroundSettledStepIndex = Math.max(this.backgroundSettledStepIndex, stepIndex);
+        // A newer native wakeup can arrive while the compact-log replay awaits
+        // session/resume. Settling the older slice must not stop that new work.
+        if (this.backgroundActivityStepIndex > stepIndex) return;
+        this.backgroundThinking = false;
+        this.backgroundPlanner = null;
+        this.backgroundActions = [];
+    }
+
+    private trackBackgroundThinking(entry: AgyBackgroundEntry): void {
+        if (entry.step_index <= this.backgroundSettledStepIndex) return;
+        if (entry.source && entry.source !== 'MODEL' && entry.type !== 'SYSTEM_MESSAGE') return;
+        if ((entry.type === 'SYSTEM_MESSAGE' || entry.type === 'PLANNER_RESPONSE')
+            && entry.step_index < this.backgroundActivityStepIndex) return;
+        if (entry.type === 'SYSTEM_MESSAGE') {
+            this.backgroundThinking = true;
+            this.backgroundPlanner = null;
+            this.backgroundActions = [];
+        } else if (entry.type === 'PLANNER_RESPONSE') {
+            this.backgroundPlanner = { ...entry, source: entry.source ?? 'MODEL' };
+            this.backgroundActions = [];
+            this.backgroundThinking = true;
+            if (entry.status === 'ERROR' || !entry.tool_calls?.length) {
+                this.backgroundActivityStepIndex = entry.step_index;
+                this.settleBackgroundThinkingThrough(entry.step_index);
+                return;
+            }
+        } else if (this.backgroundThinking && this.backgroundPlanner
+            && entry.step_index > this.backgroundPlanner.step_index) {
+            // Late results are output, not a new model turn. Only actions of an
+            // active planner batch can change its completion state.
+            this.backgroundActions = this.backgroundActions.filter((action) => action.step_index !== entry.step_index);
+            this.backgroundActions.push({ ...entry, source: entry.source ?? 'MODEL' });
+            this.backgroundActions.sort((a, b) => a.step_index - b.step_index);
+            if (isAgyTerminalToolBatch(this.backgroundPlanner, this.backgroundActions)) {
+                this.backgroundActivityStepIndex = Math.max(this.backgroundActivityStepIndex, entry.step_index);
+                this.settleBackgroundThinkingThrough(this.backgroundActivityStepIndex);
+                return;
+            }
+        } else {
+            return;
+        }
+        this.backgroundActivityStepIndex = Math.max(this.backgroundActivityStepIndex, entry.step_index);
+    }
+
+    private handleBackgroundEntries(entries: AgyBackgroundEntry[]): void {
+        // A retained modern ACP handler owns idle text, tools and timing. Its
+        // reactive path still inspects the transcript for task settlement.
+        if (this.usesLiveWakeupRendering()) return;
+        const wasThinking = this.backgroundThinking;
+        const settledBefore = this.backgroundSettledStepIndex;
+        for (const entry of entries) {
+            if (entry.type === 'SYSTEM_MESSAGE') {
+                this.reconcileBackgroundTaskCompletions([{ ...entry, source: 'SYSTEM' }]);
+            }
+            this.trackBackgroundThinking(entry);
+            if (entry.type === 'PLANNER_RESPONSE') {
+                if (entry.content?.trim()) {
+                    this.forwardBackgroundText({
+                        type: 'text', text: entry.content,
+                        id: `agy-background:${this.acpSessionId}:${entry.step_index}`
+                    });
+                }
+            } else {
+                // Reuse AGY's native task/tool cards, including failure details.
+                sendAgyTranscriptEntry(this.session.client, entry, this.acpSessionId ?? undefined);
+            }
+        }
+        // Persist the answer before ready: notifications and clients may react
+        // to ready immediately. A foreground turn owns its own ready event.
+        if (!this.turn && !this.reactiveWakeupAbort) {
+            this.session.onThinkingChange(this.backgroundThinking);
+            if (!this.backgroundThinking && (wasThinking || this.backgroundSettledStepIndex > settledBefore)
+                && this.session.queue.size() === 0 && !this.shouldExit) {
+                this.session.sendSessionEvent({ type: 'ready' });
+            }
+        }
+    }
+
+    private stopBackgroundTranscript(): void {
+        this.backgroundTranscript?.stop();
+        this.backgroundTranscript = null;
+        this.backgroundThinking = false;
+        this.backgroundSettledStepIndex = -1;
+        this.backgroundActivityStepIndex = -1;
+        this.backgroundPlanner = null;
+        this.backgroundActions = [];
+        this.backgroundReplayTexts = [];
+        this.emittedBackgroundTextIds.clear();
+    }
+
+    /** Share a stable transcript-step identity across native tail and wakeup replay. */
+    private forwardBackgroundText(message: Extract<AgentMessage, { type: 'text' }>): void {
+        if (message.id && this.emittedBackgroundTextIds.has(message.id)) return;
+        if (message.id) {
+            this.emittedBackgroundTextIds.add(message.id);
+            if (this.emittedBackgroundTextIds.size > BACKGROUND_TEXT_DEDUPE_LIMIT) {
+                const oldest = this.emittedBackgroundTextIds.values().next().value;
+                if (oldest !== undefined) this.emittedBackgroundTextIds.delete(oldest);
+            }
+        }
+        this.backgroundReplayTexts.push(message.text);
+        this.forwardAgentMessage(message);
+    }
+
     private restorePrompt(turn: AgyTurn, text: string): void {
         turn.acknowledge();
         this.session.sendSessionEvent({ type: 'abort-restore', text });
     }
 
     private async cancelActiveTurn(): Promise<void> {
+        // Capture this before suppress(): suppressing a background transcript
+        // intentionally flips canReceiveBackground, but Stop still needs to
+        // cancel the AGY request that was feeding it.
+        const hadBackgroundRequest = this.backgroundTranscript?.canReceiveBackground ?? false;
+        this.backgroundTranscript?.suppress();
+        this.backgroundThinking = false;
         const turn = this.turn;
+        // A native background request can keep the session thinking while no
+        // foreground ACP turn exists. Stop must clear that state immediately;
+        // there is no runTurn finally block to publish it for this path.
+        if (!turn) this.session.onThinkingChange(false);
         const wakeupAbort = this.reactiveWakeupAbort;
         if (wakeupAbort) {
             this.reactiveWakeupAbort = null;
@@ -2277,7 +2502,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                 if (!backend.isPromptRequestInFlight()) this.cancelOnceSent(backend, acpSessionId, turn);
                 if (turn.steers.length > 0) this.dropUnansweredSteers(backend, turn);
                 this.restartIfCancelIgnored(backend, turn);
-            } else if (wakeupAbort) {
+            } else if (wakeupAbort || hadBackgroundRequest) {
                 await backend.cancelPrompt(acpSessionId);
             }
         }
@@ -2374,6 +2599,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     }
 
     protected async cleanup(): Promise<void> {
+        this.stopBackgroundTranscript();
         this.clearAbortHandlers(this.session.client.rpcHandlerManager);
         this.session.client.rpcHandlerManager.registerHandler(RPC_METHODS.SteerQueuedMessage, async () => ({
             steered: false,
@@ -2388,6 +2614,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         const happyServer = this.happyServer;
         this.happyServer = null;
         happyServer?.stop();
+        this.flushReactiveMedia();
         logger.debug('[agy-acp] cleanup done');
     }
 }

@@ -6,9 +6,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
 import type { ApiSessionClient } from '@/api/apiSession';
-import type { AgentMessage, PermissionRequest, PromptContent } from '@/agent/types';
+import type { AgentMessage, AgentSessionConfig, PermissionRequest, PromptContent } from '@/agent/types';
 import { AcpSdkBackend } from '@/agent/backends/acp';
 import { RPC_METHODS } from '@hapi/protocol';
+import { buildHapiMcpBridge } from '@/codex/utils/buildHapiMcpBridge';
+import type { HapiDisplayedMedia } from '@/claude/utils/startHappyServer';
+import { convertAgentMessage } from '@/agent/messageConverter';
 import { AgySession } from './session';
 import type { AgyMode } from './types';
 import { AgyAcpRemoteLauncher } from './agyAcpRemoteLauncher';
@@ -87,7 +90,7 @@ function writeTranscript(
 class WakeupTestBackend {
     readonly prompts: PromptContent[][] = [];
     readonly resumeCalls: string[] = [];
-    readonly resumeConfigs: Array<{ sessionId: string; cwd: string; mcpServers: unknown[] }> = [];
+    readonly resumeConfigs: Array<AgentSessionConfig & { sessionId: string }> = [];
     readonly cancelCalls: string[] = [];
     readonly setModeCalls: string[] = [];
     readonly permissionResponses: unknown[] = [];
@@ -113,7 +116,7 @@ class WakeupTestBackend {
     async newSession(): Promise<string> {
         return this.sessionIdToCreate;
     }
-    async resumeSession(config: { sessionId: string; cwd: string; mcpServers: unknown[] }): Promise<string> {
+    async resumeSession(config: AgentSessionConfig & { sessionId: string }): Promise<string> {
         this.resumeCalls.push(config.sessionId);
         this.resumeConfigs.push(config);
         return config.sessionId;
@@ -225,6 +228,17 @@ describe('agyReactiveWakeup pure helpers', () => {
         rmSync(tempBrainDir, { recursive: true, force: true });
     });
 
+    it('settles a failed native planner response and advances past it without waiting for a successful answer', () => {
+        const steps: AgyTranscriptStep[] = [
+            { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Task finished' },
+            { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'ERROR', content: 'Model request failed' }
+        ];
+        expect(inspectAgyReactiveSteps(steps, '/work', 120, 100, TIMINGS)).toEqual({ state: 'running', latestStepIndex: 1 });
+        expect(inspectAgyReactiveSteps(steps, '/work', 160, 100, TIMINGS)).toEqual({ state: 'completed', steps, latestStepIndex: 1 });
+        expect(advanceAgyTurnTranscriptCursor(steps, -1, new Map())).toBe(-1);
+        expect(advanceAgyTurnTranscriptCursor(steps, -1, new Map([['Model request failed', 1]]))).toBe(1);
+    });
+
     it('rejects unsafe session segments and decodes JSON-serialized transcript args', () => {
         expect(agyTranscriptPaths(tempBrainDir, '../escape')).toBeNull();
         expect(agyTranscriptPaths(tempBrainDir, 'a/b')).toBeNull();
@@ -239,6 +253,66 @@ describe('agyReactiveWakeup pure helpers', () => {
             Overwrite: false,
             Plain: 'raw-string'
         });
+    });
+
+    it.each(['display_video', 'display_image', 'display_media'] as const)(
+        'replays a registered %s once after its direct or wrapped MCP result', (toolName) => {
+            for (const wrapped of [false, true]) {
+                const media: HapiDisplayedMedia = {
+                    toolName,
+                    path: 'D:/output/media',
+                    title: 'Preview',
+                    message: {
+                        type: 'generated_image',
+                        imageId: 'registered-media',
+                        fileName: 'Preview',
+                        mimeType: toolName === 'display_video' ? 'video/mp4'
+                            : toolName === 'display_image' ? 'image/png' : 'audio/wav',
+                        source: { ingress: 'mcp', toolName }
+                    }
+                };
+                const pending = [media];
+                const args = wrapped ? {
+                    ServerName: JSON.stringify('hapi'),
+                    ToolName: JSON.stringify(toolName),
+                    Arguments: JSON.stringify({ path: media.path, title: media.title })
+                } : { path: JSON.stringify(media.path), title: JSON.stringify(media.title) };
+                const steps: AgyTranscriptStep[] = [
+                    { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+                        { name: wrapped ? 'call_mcp_tool' : `mcp_hapi_${toolName}`, args }
+                    ] },
+                    { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Displayed media: Preview' },
+                    { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Finished.' }
+                ];
+                const replay = convertAgyReactiveSteps('media-session', steps, [], pending);
+                expect(replay.messages.map((message) => message.type)).toEqual([
+                    'tool_call', 'tool_result', 'generated_image', 'text'
+                ]);
+                expect(replay.messages[2]).toEqual(media.message);
+                expect(pending).toEqual([]);
+                // A second transcript read cannot emit the same registered card.
+                expect(convertAgyReactiveSteps('media-session', steps, [], pending).messages
+                    .filter((message) => message.type === 'generated_image')).toEqual([]);
+            }
+        }
+    );
+
+    it('does not fabricate media from success text or consume a different MCP display', () => {
+        const pending: HapiDisplayedMedia[] = [{
+            toolName: 'display_video', path: '/private/other.mp4',
+            message: { type: 'generated_image', imageId: 'other', fileName: 'other.mp4', mimeType: 'video/mp4' }
+        }];
+        const steps: AgyTranscriptStep[] = [
+            { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [
+                { name: 'mcp_hapi_display_video', args: { path: '"/output/clip.mp4"' } }
+            ] },
+            { step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'Displayed video: clip.mp4' }
+        ];
+        expect(convertAgyReactiveSteps('media-session', steps, [], pending).messages
+            .filter((message) => message.type === 'generated_image')).toEqual([]);
+        expect(pending).toHaveLength(1);
+        expect(convertAgyReactiveSteps('media-session', steps, []).messages
+            .filter((message) => message.type === 'generated_image')).toEqual([]);
     });
 
     it('ignores incomplete trailing JSONL lines and upgrades truncated steps from transcript_full.jsonl', () => {
@@ -500,7 +574,7 @@ describe('agyReactiveWakeup pure helpers', () => {
                 status: 'completed',
                 output: '1: hello'
             },
-            { type: 'text', text: 'Background build succeeded.' }
+            { type: 'text', text: 'Background build succeeded.', id: 'agy-background:conv-xyz:13' }
         ]);
     });
 
@@ -872,6 +946,168 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         }
     });
 
+    it('delivers background MCP media in transcript order once and preserves MCP tools across wakeups', async () => {
+        const backend = new WakeupTestBackend();
+        const { session, queue, client } = makeHarness();
+        backend.promptScripts.push(async (onUpdate) => {
+            writeTranscript(tempBrainDir, backend.sessionIdToCreate, [
+                { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Prepare media' },
+                { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting.' }
+            ]);
+            onUpdate({ type: 'text', text: 'Waiting.' });
+            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        const launcher = new AgyAcpRemoteLauncher(session, {
+            createBackend: () => backend as unknown as AcpSdkBackend,
+            brainDir: tempBrainDir, reactivePollMs: 15, reactiveSettleMs: 25
+        });
+        const run = launcher.launch();
+        try {
+            queue.push('Prepare media', { permissionMode: 'always-proceed' }, 'msg-1');
+            await vi.waitFor(() => expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
+            const deferMedia = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.deferDisplayMedia!;
+            const { compactPath } = agyTranscriptPaths(tempBrainDir, backend.sessionIdToCreate)!;
+            const media: HapiDisplayedMedia[] = [
+                ['display_video', 'video/mp4'], ['display_image', 'image/png'], ['display_media', 'audio/wav']
+            ].map(([toolName, mimeType], index) => ({
+                toolName: toolName as HapiDisplayedMedia['toolName'],
+                path: `D:/output/preview-${index}`, title: `Preview ${index}`,
+                message: {
+                    type: 'generated_image', imageId: `registered-${index}`, fileName: `Preview ${index}`, mimeType,
+                    source: { ingress: 'mcp', toolName }
+                }
+            }));
+
+            // Also cover the race where MCP completes before HAPI's watcher
+            // has entered runReactiveWakeup: the transcript is already pending.
+            appendFileSync(compactPath, [
+                { step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Background task finished.' },
+                { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Here are the previews.',
+                    tool_calls: media.map((entry) => ({ name: `mcp_hapi_${entry.toolName}`, args: {
+                        path: JSON.stringify(entry.path), title: JSON.stringify(entry.title)
+                    } })) }
+            ].map((step) => JSON.stringify(step) + '\n').join(''));
+            client.sendAgentMessage.mockClear();
+            client.sendSessionEvent.mockClear();
+            for (const entry of media) expect(deferMedia(entry)).toBe(true);
+            expect(client.sendAgentMessage).not.toHaveBeenCalled();
+
+            appendFileSync(compactPath, [
+                ...media.map((entry, index) => ({ step_index: 4 + index, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+                    content: `Created At: 2026-11-25T00:00:00Z\nDisplayed media: ${entry.title}` })),
+                { step_index: 7, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'All previews ready.' }
+            ].map((step) => JSON.stringify(step) + '\n').join(''));
+            await vi.waitFor(() => {
+                expect(backend.resumeCalls).toHaveLength(1);
+                expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' });
+            });
+            const sent = client.sendAgentMessage.mock.calls.map(([message]) => message);
+            expect(sent.map((message) => message.type)).toEqual([
+                'message', 'tool-call', 'tool-call-result', 'generated-image',
+                'tool-call', 'tool-call-result', 'generated-image',
+                'tool-call', 'tool-call-result', 'generated-image', 'message'
+            ]);
+            for (const [index, entry] of media.entries()) {
+                expect(sent[1 + index * 3]).toMatchObject({
+                    name: `mcp__hapi__${entry.toolName}`, input: { path: entry.path, title: entry.title }
+                });
+                expect(sent[3 + index * 3]).toMatchObject({
+                    imageId: entry.message.imageId, mimeType: entry.message.mimeType, source: entry.message.source
+                });
+            }
+
+            // A later wakeup keeps the same nonempty bridge configuration and
+            // cannot duplicate any of the first wakeup's media references.
+            client.sendSessionEvent.mockClear();
+            appendFileSync(compactPath, [
+                { step_index: 8, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Timer fired.' },
+                { step_index: 9, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Still ready.' }
+            ].map((step) => JSON.stringify(step) + '\n').join(''));
+            await vi.waitFor(() => {
+                expect(backend.resumeCalls).toHaveLength(2);
+                expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' });
+            });
+            expect(backend.resumeConfigs[0].mcpServers).toHaveLength(1);
+            expect(backend.resumeConfigs[1].mcpServers).toEqual(backend.resumeConfigs[0].mcpServers);
+            expect(client.sendAgentMessage.mock.calls.filter(([message]) => message.type === 'generated-image')).toHaveLength(3);
+            expect(deferMedia(media[0])).toBe(false); // An idle standalone display still sends immediately.
+
+            // Foreground display calls still use immediate MCP delivery and
+            // retain the same canonical tool names and media references.
+            backend.promptScripts.push(async (onUpdate) => {
+                for (const [index, entry] of media.entries()) {
+                    const args = { path: entry.path, title: entry.title };
+                    onUpdate({ type: 'tool_call', id: `live-${index}`, name: `mcp_hapi_${entry.toolName}`,
+                        nativeName: `mcp_hapi_${entry.toolName}`, nativeArgs: args, input: args, status: 'in_progress' });
+                    expect(deferMedia(entry)).toBe(false);
+                    client.sendAgentMessage(convertAgentMessage(entry.message));
+                    onUpdate({ type: 'tool_result', id: `live-${index}`, output: 'Displayed media', status: 'completed' });
+                }
+                onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
+            });
+            client.sendAgentMessage.mockClear();
+            client.sendSessionEvent.mockClear();
+            queue.push('Show the previews again', { permissionMode: 'always-proceed' }, 'msg-2');
+            await vi.waitFor(() => expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
+            const live = client.sendAgentMessage.mock.calls.map(([message]) => message);
+            expect(live.filter((message) => message.type === 'generated-image')).toHaveLength(3);
+            for (const [index, entry] of media.entries()) {
+                expect(live).toContainEqual(expect.objectContaining({
+                    type: 'tool-call', callId: `live-${index}`, name: `mcp__hapi__${entry.toolName}`,
+                    input: { path: entry.path, title: entry.title }
+                }));
+                expect(live).toContainEqual(expect.objectContaining({
+                    type: 'generated-image', imageId: entry.message.imageId, mimeType: entry.message.mimeType,
+                    source: entry.message.source
+                }));
+            }
+        } finally {
+            queue.close();
+            await run;
+        }
+    });
+
+    it('flushes successful deferred media when user input interrupts an incomplete wakeup', async () => {
+        const backend = new WakeupTestBackend();
+        const { session, queue, client } = makeHarness();
+        backend.promptScripts.push(async (onUpdate) => {
+            writeTranscript(tempBrainDir, backend.sessionIdToCreate, [
+                { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'Prepare media' },
+                { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting.' }
+            ]);
+            onUpdate({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        const launcher = new AgyAcpRemoteLauncher(session, {
+            createBackend: () => backend as unknown as AcpSdkBackend,
+            brainDir: tempBrainDir, reactivePollMs: 15, reactiveSettleMs: 25
+        });
+        const run = launcher.launch();
+        try {
+            queue.push('Prepare media', { permissionMode: 'always-proceed' }, 'msg-1');
+            await vi.waitFor(() => expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' }));
+            const deferMedia = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.deferDisplayMedia!;
+            const { compactPath } = agyTranscriptPaths(tempBrainDir, backend.sessionIdToCreate)!;
+            appendFileSync(compactPath, JSON.stringify({
+                step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Background ready.'
+            }) + '\n');
+            expect(deferMedia({
+                toolName: 'display_video', path: 'D:/clip.mp4',
+                message: { type: 'generated_image', imageId: 'registered-video', fileName: 'clip.mp4', mimeType: 'video/mp4' }
+            })).toBe(true);
+            expect(client.sendAgentMessage.mock.calls.some(([message]) => message.type === 'generated-image')).toBe(false);
+            queue.push('Continue with another task', { permissionMode: 'always-proceed' }, 'msg-2');
+            await vi.waitFor(() => expect(backend.prompts).toHaveLength(2));
+            const sent = client.sendAgentMessage.mock.calls.map(([message]) => message);
+            expect(sent.filter((message) => message.type === 'generated-image')).toHaveLength(1);
+            expect(sent.findIndex((message) => message.type === 'generated-image')).toBeLessThan(
+                sent.findIndex((message) => message.type === 'message' && message.message === 'ok')
+            );
+        } finally {
+            queue.close();
+            await run;
+        }
+    });
+
     it('wakes up on completed background turn, emits background Bash result + text + summary, and advances cursor via resumeSession', async () => {
         const backend = new WakeupTestBackend();
         const { session, queue, client } = makeHarness('always-proceed');
@@ -972,6 +1208,16 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
             expect(backend.resumeCalls).toEqual([backend.sessionIdToCreate]);
             expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' });
         });
+        expect(backend.resumeConfigs).toEqual([{
+            sessionId: backend.sessionIdToCreate,
+            cwd: session.path,
+            mcpServers: [{
+                name: 'hapi',
+                command: 'hapi',
+                args: ['mcp', '--url', 'http://127.0.0.1:0/mcp'],
+                env: []
+            }]
+        }]);
 
         // The wakeup's real completion retires the indicator entry: an empty
         // snapshot follows so the hub stops showing the command as running.
@@ -1259,12 +1505,20 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
 
         const abortHandler = client.rpcHandlerManager.handlers.get('abort');
         expect(abortHandler).toBeDefined();
+        const deferMedia = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.deferDisplayMedia!;
+        expect(deferMedia({
+            toolName: 'display_video', path: 'D:/clip.mp4',
+            message: { type: 'generated_image', imageId: 'before-stop', fileName: 'clip.mp4', mimeType: 'video/mp4' }
+        })).toBe(true);
         await abortHandler!();
 
         await vi.waitFor(() => {
             expect(backend.cancelCalls).toContain(backend.sessionIdToCreate);
             expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'message', message: 'Turn aborted' });
             expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' });
+            expect(client.sendAgentMessage.mock.calls.filter(([message]) => message.type === 'generated-image')).toEqual([
+                [expect.objectContaining({ imageId: 'before-stop' })]
+            ]);
         });
 
         queue.close();

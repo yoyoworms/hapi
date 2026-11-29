@@ -5,11 +5,17 @@ import { GeneratedImageCard } from '@/components/AssistantChat/messages/ToolMess
 import { I18nProvider } from '@/lib/i18n-context'
 import type { ApiClient } from '@/api/client'
 import type { HappyChatContextValue } from '@/components/AssistantChat/context'
+import type { GeneratedImageBlock } from '@/chat/types'
+import { normalizeAgentRecord } from '@/chat/normalizeAgent'
+import { reduceTimeline } from '@/chat/reducerTimeline'
+import { filterConciseChatBlocks } from '@/chat/conciseView'
+import { buildVisibleChatBlocks } from '@/chat/toolGroups'
 
 function renderCard(options: {
     mimeType: string | null
     locale?: 'en' | 'zh-CN'
     getGeneratedImageBlob?: ReturnType<typeof vi.fn>
+    block?: GeneratedImageBlock
 }) {
     if (options.locale) {
         localStorage.setItem('hapi-lang', options.locale)
@@ -45,6 +51,7 @@ function renderCard(options: {
                         imageId: 'img-1',
                         fileName: 'clip.mp4',
                         mimeType: options.mimeType,
+                        ...options.block,
                     }}
                 />
             </HappyChatProvider>
@@ -55,6 +62,44 @@ function renderCard(options: {
 }
 
 describe('GeneratedImageCard video fetch', () => {
+    it.each([
+        { toolName: 'display_video', mimeType: 'video/mp4', button: 'Load video' },
+        { toolName: 'display_image', mimeType: 'image/png', button: null },
+        { toolName: 'display_media', mimeType: 'audio/wav', button: 'Load audio' }
+    ])('renders a replayed $toolName card without another user prompt', async ({ toolName, mimeType, button }) => {
+        const wire = [
+            { type: 'message', message: 'Waiting for the background task.' },
+            { type: 'message', message: 'The preview is ready.' },
+            { type: 'tool-call', callId: 'agy-wakeup-1-0', name: `mcp__hapi__${toolName}`,
+                input: { path: 'D:/preview', title: 'Preview' }, status: 'completed' },
+            { type: 'tool-call-result', callId: 'agy-wakeup-1-0', output: 'Displayed media: Preview' },
+            { type: 'generated-image', imageId: 'background-media', fileName: 'Preview', mimeType,
+                id: 'media-message', source: { ingress: 'mcp', toolName } },
+            { type: 'message', message: 'Background task completed.' }
+        ]
+        const messages = wire.map((data, index) =>
+            normalizeAgentRecord(`row-${index}`, null, index + 1, { type: 'codex', data })!
+        )
+        const { blocks } = reduceTimeline(messages, {
+            permissionsById: new Map(), groups: new Map(), consumedGroupIds: new Set(),
+            titleChangesByToolUseId: new Map(), emittedTitleChangeToolUseIds: new Set()
+        })
+        for (const concise of [false, true]) {
+            const visible = buildVisibleChatBlocks(concise ? filterConciseChatBlocks(blocks) : blocks, {
+                hasMoreMessages: false, groupingMode: 'classified'
+            })
+            expect(visible.filter((block) => block.kind === 'generated-image')).toEqual([
+                expect.objectContaining({ imageId: 'background-media', mimeType, source: { ingress: 'mcp', toolName } })
+            ])
+        }
+        const mediaBlock = blocks.find((block): block is GeneratedImageBlock => block.kind === 'generated-image')!
+        const { getGeneratedImageBlob } = renderCard({ mimeType, block: mediaBlock })
+        if (button) fireEvent.click(screen.getByRole('button', { name: button }))
+        await waitFor(() => expect(getGeneratedImageBlob).toHaveBeenCalledWith('session-1', 'background-media'))
+        if (mimeType.startsWith('video/')) expect(document.querySelector('video[controls]')).toBeInTheDocument()
+        if (mimeType.startsWith('audio/')) expect(document.querySelector('audio[controls]')).toBeInTheDocument()
+    })
+
     it('labels displayed images in English without implying AI generation', () => {
         renderCard({ mimeType: 'image/png', locale: 'en' })
 
