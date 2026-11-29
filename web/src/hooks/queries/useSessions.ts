@@ -1,13 +1,18 @@
+import { useContext } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { compareSessionSummaries, mergeReadState } from '@hapi/protocol'
 import type { ApiClient } from '@/api/client'
 import type { SessionsResponse, SessionSummary } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
 import { reconcileAttachedJobsFromCache } from './reconcileAttachedJobs'
+import { SessionListReadyContext } from './sessionListBootstrap'
 
 export type UseSessionsOptions = {
     enabled?: boolean
+    bootstrapReady?: boolean
 }
+
+const EMPTY_SESSIONS: SessionSummary[] = []
 
 // Session summaries are kept current by the global SSE stream, which patches
 // the React Query cache as lifecycle events arrive.  The REST query is mainly
@@ -24,13 +29,16 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
     refetch: () => Promise<unknown>
 } {
     const queryClient = useQueryClient()
+    const contextReady = useContext(SessionListReadyContext)
+    const ready = options.bootstrapReady ?? contextReady
+    const enabled = Boolean(api) && (options.enabled ?? true)
     const query = useQuery({
         queryKey: queryKeys.sessions,
-        queryFn: async () => {
+        queryFn: async ({ signal }) => {
             if (!api) {
                 throw new Error('API unavailable')
             }
-            const response = await api.getSessions()
+            const response = await api.getSessions(signal)
             // SSE may have delivered newer input while this GET was in flight.
             // Retain its monotonic ordering clock, not deleted rows or stale data.
             const current = queryClient.getQueryData<SessionsResponse>(queryKeys.sessions)
@@ -48,14 +56,14 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
             }
             return reconcileAttachedJobsFromCache(withClocks, current)
         },
-        enabled: Boolean(api) && (options.enabled ?? true),
+        enabled: enabled && ready,
         staleTime: SESSION_LIST_STALE_TIME_MS,
         refetchOnReconnect: false,
     })
 
     return {
-        sessions: query.data?.sessions ?? [],
-        isLoading: query.isLoading,
+        sessions: query.data?.sessions ?? EMPTY_SESSIONS,
+        isLoading: query.isLoading || (enabled && !ready && query.isPending),
         error: query.error instanceof Error ? query.error.message : query.error ? 'Failed to load sessions' : null,
         refetch: query.refetch,
     }

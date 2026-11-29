@@ -13,12 +13,14 @@ import { useServerUrl } from '@/hooks/useServerUrl'
 import { useSSE } from '@/hooks/useSSE'
 import { useDelayedFlag } from '@/hooks/useDelayedFlag'
 import { useSessions } from '@/hooks/queries/useSessions'
+import { SessionListReadyContext, useSessionListBootstrap } from '@/hooks/queries/sessionListBootstrap'
 import { useReconnectingState } from '@/hooks/useReconnectingState'
 import { useSyncingState } from '@/hooks/useSyncingState'
 import { pushNotificationsDisabled, usePushNotifications } from '@/hooks/usePushNotifications'
 import { useViewportHeight } from '@/hooks/useViewportHeight'
 import { useVisibilityReporter } from '@/hooks/useVisibilityReporter'
 import { getAppSseResyncQueryKeys } from '@/lib/sseResync'
+import { queryKeys } from '@/lib/query-keys'
 import { refreshAllAgyCatalogs } from '@/lib/agyCatalogAnnouncement'
 import { AppContextProvider } from '@/lib/app-context'
 import { clearMessageWindow, recoverWindowAfterGapResume, rewindMessageWindow, syncTailMessages } from '@/lib/message-window-store'
@@ -210,13 +212,14 @@ function AppInner() {
     const isFirstConnectRef = useRef(true)
     const baseUrlRef = useRef(baseUrl)
     const pushPromptedRef = useRef(false)
+    const { ready: sessionListReady, release: releaseSessionList } = useSessionListBootstrap(api)
     const { appBadgeEnabled: appBadgePreferenceEnabled } = useAppBadgePreference()
     const appBadgeEnabled = Boolean(api && token && appBadgePreferenceEnabled && canUseAppBadging())
     const {
         sessions: appBadgeSessions,
         isLoading: appBadgeSessionsLoading,
         error: appBadgeSessionsError,
-    } = useSessions(api, { enabled: appBadgeEnabled })
+    } = useSessions(api, { enabled: appBadgeEnabled, bootstrapReady: sessionListReady })
     useAppBadge({
         enabled: appBadgeEnabled,
         scope: baseUrl,
@@ -292,12 +295,14 @@ function AppInner() {
         reportSseConnect()
 
         const isFirstConnect = isFirstConnectRef.current
-        const invalidationKeys = getAppSseResyncQueryKeys(info, isFirstConnect)
+        const listState = isFirstConnect ? queryClient.getQueryState(queryKeys.sessions) : undefined
+        const listSnapshotStarted = Boolean(listState && (listState.status !== 'pending' || listState.fetchStatus !== 'idle'))
+        const invalidationKeys = getAppSseResyncQueryKeys(info, isFirstConnect, listSnapshotStarted)
+        releaseSessionList()
 
         // The hub replayed every event missed during the gap, so the caches
         // are already consistent - the full refetch below would only re-download
-        // what the replay just delivered. First connects and long gaps arrive
-        // with resumed=false and take the resync path.
+        // what the replay just delivered. Long gaps still take the resync path.
         if (invalidationKeys.length === 0) {
             return
         }
@@ -315,7 +320,15 @@ function AppInner() {
             startSync()
         }
         const invalidations = [
-            ...invalidationKeys.map((queryKey) => queryClient.invalidateQueries({ queryKey })),
+            ...invalidationKeys.map(async (queryKey) => {
+                // If a slow handshake let the fallback start first, the first
+                // snapshot may miss events. With no data, invalidation alone
+                // would reuse the in-flight request rather than replace it.
+                if (queryKey === queryKeys.sessions && listState?.status === 'pending' && listState.fetchStatus === 'fetching') {
+                    await queryClient.cancelQueries({ queryKey, exact: true })
+                }
+                await queryClient.invalidateQueries({ queryKey })
+            }),
             refreshAllAgyCatalogs(queryClient)
         ]
         const refreshMessages = (selectedSessionId && api)
@@ -331,9 +344,10 @@ function AppInner() {
                     endSync()
                 }
             })
-    }, [api, queryClient, selectedSessionId, startSync, endSync, reportSseConnect])
+    }, [api, queryClient, selectedSessionId, startSync, endSync, reportSseConnect, releaseSessionList])
 
     const handleSseDisconnect = useCallback((reason: string) => {
+        releaseSessionList()
         // Only show reconnecting banner if we've already connected once
         if (!isFirstConnectRef.current) {
             reportSseDisconnect(reason)
@@ -341,7 +355,7 @@ function AppInner() {
         if (reason === 'closed') {
             handleSseClosed()
         }
-    }, [handleSseClosed, reportSseDisconnect])
+    }, [handleSseClosed, reportSseDisconnect, releaseSessionList])
 
     const handleSseEvent = useCallback((event: SyncEvent) => {
         if (event.type !== 'messages-invalidated') {
@@ -615,7 +629,9 @@ function AppInner() {
                     />
                     <RunnerVersionSkewBanner inStatusStack={connectionBannerHeight > 0} />
                     <div className="flex min-h-0 flex-1 flex-col">
-                        <Outlet />
+                        <SessionListReadyContext.Provider value={sessionListReady}>
+                            <Outlet />
+                        </SessionListReadyContext.Provider>
                     </div>
                 </div>
                 <ToastContainer />

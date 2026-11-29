@@ -436,9 +436,9 @@ export class ApiClient {
         })
     }
 
-    async getSessions(): Promise<SessionsResponse> {
+    async getSessions(signal?: AbortSignal): Promise<SessionsResponse> {
         const sample = this.hubClock.beginSample()
-        const response = await this.request<SessionsResponse>('/api/sessions')
+        const response = await this.request<SessionsResponse>('/api/sessions', { signal })
         if (response.serverTime !== undefined) this.hubClock.observe(response.serverTime, sample)
         return response
     }

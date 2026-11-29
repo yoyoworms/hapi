@@ -65,6 +65,7 @@ import { refreshSessionDetailPreservingActive } from '@/lib/session-detail-optim
 import { inactiveSessionCanResume, resolveCursorReopenGate } from '@/lib/sessionResume'
 import { isOnSessionPage, resolveVoiceSession } from '@/lib/dictationSend'
 import { configureSessionReadState, observeSessionReadStates } from '@/lib/sessionLastSeen'
+import type { SessionSummary } from '@/types/api'
 import { useSessionBrowserTitle } from '@/hooks/useSessionBrowserTitle'
 import { clearCodexImportedSession } from '@/lib/codexImportedSessions'
 import { getMergedSessionRedirectId, getSupersedingSessionId, prepareFollowSupersedingSession, shouldFollowSupersedingSession } from '@/routes/sessions/followSupersedingSession'
@@ -151,6 +152,8 @@ function SettingsIcon(props: { className?: string }) {
     )
 }
 
+const EMPTY_SESSION_ROWS: SessionSummary[] = []
+
 function SessionsPage() {
     const { api, baseUrl, titleSuggestionAvailable = false } = useAppContext()
     const navigate = useNavigate()
@@ -160,7 +163,7 @@ function SessionsPage() {
     const { t } = useTranslation()
     const addToast = useAddToast()
     const { sessions, isLoading, error, refetch } = useSessions(api)
-    const [initializedHub, setInitializedHub] = useState<string | null>(null)
+    const [initializedReadStateScope, setInitializedReadStateScope] = useState<string | null>(null)
     const { machines } = useMachines(api, true)
     const handleRefresh = useCallback(() => {
         return (async () => {
@@ -198,6 +201,8 @@ function SessionsPage() {
         [selectedSessionId, sessions]
     )
     const readStateScope = api?.getReadStateScope()
+    const listIdentity = readStateScope ?? baseUrl
+    const isListReady = initializedReadStateScope === listIdentity
     useEffect(() => {
         const scope = readStateScope
         if (!api || !scope) return
@@ -207,12 +212,12 @@ function SessionsPage() {
         })
     }, [api, readStateScope])
     useEffect(() => {
-        if (isLoading || error) {
+        if (isLoading || (error && sessions.length === 0)) {
             return
         }
         observeSessionReadStates(sessions)
-        setInitializedHub(baseUrl)
-    }, [baseUrl, error, isLoading, sessions])
+        setInitializedReadStateScope(listIdentity)
+    }, [error, isLoading, listIdentity, sessions])
     const isSessionsIndex = pathname === '/sessions' || pathname === '/sessions/'
     const sidebarSearch = useLocation({ select: location => location.search })
     const [isSidebarVisible, setIsSidebarVisible] = useState(
@@ -318,8 +323,10 @@ function SessionsPage() {
                         </div>
                     ) : null}
                     <SessionList
-                        key={initializedHub === baseUrl ? 'last-seen-ready' : 'last-seen-pending'}
-                        sessions={sessions}
+                        key={listIdentity}
+                        // Mount rows only once, after the scoped unread state
+                        // has been hydrated. Keep the toolbar/scroll shell intact.
+                        sessions={isListReady ? sessions : EMPTY_SESSION_ROWS}
                         selectedSessionId={selectedSessionId}
                         onSelect={handleSelectSession}
                         onNewSession={() => navigate({
@@ -329,7 +336,7 @@ function SessionsPage() {
                         onNewSessionInDirectory={handleNewSessionInDirectory}
                         onBrowse={canBrowse ? () => navigate({ to: '/browse' }) : undefined}
                         onRefresh={handleRefresh}
-                        isLoading={isLoading}
+                        isLoading={isLoading || (!error && !isListReady)}
                         // Keep ranks: new 4, sort and filter 5, settings 6,
                         // mark-all 7, browse 8. Higher sheds into More first (#2039).
                         renderHeader

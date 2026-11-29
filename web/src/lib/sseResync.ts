@@ -5,14 +5,16 @@ export type QueryKey = readonly unknown[]
 
 export function getAppSseResyncQueryKeys(
     info: SseConnectInfo,
-    isFirstConnect: boolean
+    isFirstConnect: boolean,
+    sessionListSnapshotStarted: boolean
 ): QueryKey[] {
     if (info.resumed && !isFirstConnect) {
         return []
     }
 
     return [
-        queryKeys.sessions,
+        // A not-yet-started snapshot will fetch after this handshake on its own.
+        ...(!isFirstConnect || sessionListSnapshotStarted ? [queryKeys.sessions] : []),
         queryKeys.scratchlistSessionIds,
         ['session']
     ]
