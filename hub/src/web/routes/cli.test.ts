@@ -1,8 +1,11 @@
 import { afterAll, afterEach, beforeAll, describe, expect, it, mock } from 'bun:test'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { gunzipSync } from 'node:zlib'
 import { Hono } from 'hono'
 import type { SyncEngine } from '../../sync/syncEngine'
-import { createConfiguration, getConfiguration } from '../../configuration'
+import { createConfiguration, getConfiguration, resetConfigurationForTests } from '../../configuration'
 import { writeAutoBridgeTransientModelErrorsEnabled } from '../../config/autoBridgeTransientModelErrors'
 import { createCliRoutes } from './cli'
 import { SessionIdentityConflictError } from '../../store/sessions'
@@ -21,6 +24,8 @@ function authHeaders() {
 
 const testCliApiToken = 'test-cli-token-0123456789abcdef'
 let previousCliApiToken: string | undefined
+let homeDir = ''
+let previousHapiHome: string | undefined
 
 function restoreCliApiTokenEnv(): void {
     if (previousCliApiToken === undefined) delete process.env.CLI_API_TOKEN
@@ -29,15 +34,28 @@ function restoreCliApiTokenEnv(): void {
 
 beforeAll(async () => {
     previousCliApiToken = process.env.CLI_API_TOKEN
-    // Do not let a developer's real settings.json (including an old
-    // namespace-suffixed token) make this route test fail during setup.
+    previousHapiHome = process.env.HAPI_HOME
+    homeDir = mkdtempSync(join(tmpdir(), 'hapi-cli-test-'))
+    process.env.HAPI_HOME = homeDir
+    // Do not let a developer's real token or settings.json affect route setup.
     process.env.CLI_API_TOKEN = testCliApiToken
+    resetConfigurationForTests()
     try {
         const config = await createConfiguration()
         config._setCliApiToken('test-token', 'env', false)
         await config.setGithubPrAwareness(true)
     } finally {
         restoreCliApiTokenEnv()
+    }
+}, 30_000)
+
+afterAll(() => {
+    restoreCliApiTokenEnv()
+    if (previousHapiHome === undefined) delete process.env.HAPI_HOME
+    else process.env.HAPI_HOME = previousHapiHome
+    if (homeDir) {
+        resetConfigurationForTests(homeDir)
+        rmSync(homeDir, { recursive: true, force: true })
     }
 })
 
@@ -77,7 +95,6 @@ describe('cli shutdown preparation', () => {
     })
 })
 
-afterAll(restoreCliApiTokenEnv)
 
 describe('cli resume routes', () => {
     it('returns local resumable sessions', async () => {
@@ -417,6 +434,61 @@ describe('cli lazy session creation', () => {
         expect(getOrCreateSession).not.toHaveBeenCalled()
     })
 
+    it('rejects session create with malformed metadata.waiting (#2616)', async () => {
+        const getOrCreateSession = mock(() => ({ id: sessionId }))
+        const app = createApp({
+            getOrCreateSession
+        } as never)
+
+        const response = await app.request('/cli/sessions', {
+            method: 'POST',
+            headers: {
+                ...authHeaders(),
+                'content-type': 'application/json'
+            },
+            body: JSON.stringify({
+                id: sessionId,
+                tag: 'lazy-tag',
+                metadata: {
+                    path: '/tmp/project',
+                    waiting: { reason: 'watch CI' }
+                }
+            })
+        })
+
+        expect(response.status).toBe(400)
+        expect(await response.json()).toEqual({ error: 'Invalid metadata.waiting' })
+        expect(getOrCreateSession).not.toHaveBeenCalled()
+    })
+
+    it('rejects session adopt with malformed metadata.waiting (#2616)', async () => {
+        const adoptPreallocatedSession = mock(() => ({ id: sessionId }))
+        const app = createApp({
+            adoptPreallocatedSession
+        } as never)
+
+        const response = await app.request('/cli/sessions', {
+            method: 'POST',
+            headers: {
+                ...authHeaders(),
+                'content-type': 'application/json'
+            },
+            body: JSON.stringify({
+                id: sessionId,
+                adopt: true,
+                tag: 'adopt-tag',
+                metadata: {
+                    path: '/tmp/project',
+                    waiting: { reason: 'missing since' }
+                }
+            })
+        })
+
+        expect(response.status).toBe(400)
+        expect(await response.json()).toEqual({ error: 'Invalid metadata.waiting' })
+        expect(adoptPreallocatedSession).not.toHaveBeenCalled()
+    })
+
     it('rejects an embedded machine owned by another namespace', async () => {
         const getOrCreateMachine = mock(() => ({ id: 'machine-1' }))
         const getOrCreateSession = mock(() => ({ id: sessionId }))
@@ -485,7 +557,7 @@ describe('cli features and external-refs read', () => {
 describe('cli autoBridgeTransientModelErrors namespace gate', () => {
     afterEach(async () => {
         await writeAutoBridgeTransientModelErrorsEnabled(getConfiguration().dataDir, false)
-    })
+    }, 30_000)
 
     it('returns hub auto-bridge only for the default namespace', async () => {
         await writeAutoBridgeTransientModelErrorsEnabled(getConfiguration().dataDir, true)

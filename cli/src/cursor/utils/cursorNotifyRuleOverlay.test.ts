@@ -7,6 +7,7 @@ import {
     mkdtempSync,
     readFileSync,
     readdirSync,
+    realpathSync,
     rmSync,
     statSync,
     symlinkSync,
@@ -86,7 +87,7 @@ describe('installCursorNotifyRuleOverlay', () => {
         }
     });
 
-    const rulePathOf = (root: string) => join(root, '.cursor', 'rules', 'hapi-session.mdc');
+    const rulePathOf = (root: string) => join(realpathSync(root), '.cursor', 'rules', 'hapi-session.mdc');
 
     it('keeps ownership state outside the workspace', () => {
         mkdirSync(join(cwd, '.cursor', 'rules'), { recursive: true });
@@ -196,7 +197,7 @@ describe('installCursorNotifyRuleOverlay', () => {
 
     it('installs the alternate rule when the primary path is git-tracked', () => {
         const primary = rulePathOf(cwd);
-        const alternate = join(cwd, '.cursor', 'rules', RULE_FILENAME_ALTERNATE);
+        const alternate = join(realpathSync(cwd), '.cursor', 'rules', RULE_FILENAME_ALTERNATE);
         mkdirSync(join(cwd, '.cursor', 'rules'), { recursive: true });
         const tracked = [
             '---',
@@ -239,7 +240,7 @@ describe('installCursorNotifyRuleOverlay', () => {
 
     it('scopes restore snapshots to the selected rule path', () => {
         const primary = rulePathOf(cwd);
-        const alternate = join(cwd, '.cursor', 'rules', RULE_FILENAME_ALTERNATE);
+        const alternate = join(realpathSync(cwd), '.cursor', 'rules', RULE_FILENAME_ALTERNATE);
         mkdirSync(join(cwd, '.cursor', 'rules'), { recursive: true });
         const altUser = '# pre-existing alternate user rule\n';
         writeFileSync(alternate, altUser, 'utf-8');

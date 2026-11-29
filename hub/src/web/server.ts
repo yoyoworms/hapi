@@ -36,6 +36,7 @@ import { createCliRoutes } from './routes/cli'
 import { createCodexDesktopRoutes } from './routes/codexDesktop'
 import { createLocalSessionRoutes } from './routes/localSessions/createLocalSessionRoutes'
 import { PI_LOCAL_SESSION_SOURCE, OPENCODE_LOCAL_SESSION_SOURCE, CLAUDE_LOCAL_SESSION_SOURCE } from './routes/localSessions/sources'
+import { createCursorLocalSessionRoutes } from './routes/cursorLocalSessions'
 import { createPushRoutes } from './routes/push'
 import { createDevicesRoutes } from './routes/devices'
 import { createVoiceRoutes } from './routes/voice'
@@ -240,12 +241,26 @@ function withVaryAcceptEncoding(response: Response): Response {
     }
 }
 
-function getStaticCacheHeaders(requestPath: string, options?: { spaFallback?: boolean }): Record<string, string> {
+export function getStaticCacheHeaders(requestPath: string, options?: { spaFallback?: boolean }): Record<string, string> {
     if (!options?.spaFallback && requestPath === '/sw.js') {
         return {
             'Cache-Control': 'no-store, no-cache, must-revalidate',
             'CDN-Cache-Control': 'no-store',
             'Cloudflare-CDN-Cache-Control': 'no-store'
+        }
+    }
+    if (!options?.spaFallback && requestPath.startsWith('/assets/fonts/')) {
+        // copyKaTeXFonts (web/vite.config.ts) copies the katex fonts into
+        // assets/fonts/ under their original, non-content-hashed names — the
+        // only non-hashed family under /assets/ — so they must not get the
+        // blanket immutable rule: a katex upgrade can revise a same-named
+        // font, and immutable would pin stale bytes for up to a year in the
+        // browser HTTP cache, the SW precache (vite-plugin-pwa's default
+        // dontCacheBustURLsMatching ^assets/ leaves these entries without a
+        // revision, so workbox installs fetch them through the HTTP cache)
+        // and any CDN edge that respects origin max-age.
+        return {
+            'Cache-Control': 'public, max-age=86400'
         }
     }
     if (!options?.spaFallback && requestPath.startsWith('/assets/')) {
@@ -403,6 +418,12 @@ export function createWebApp(options: {
         store: options.store,
         getSyncEngine: options.getSyncEngine,
         sources: [PI_LOCAL_SESSION_SOURCE, OPENCODE_LOCAL_SESSION_SOURCE, CLAUDE_LOCAL_SESSION_SOURCE]
+    }))
+    // Cursor: same REST pair as the registry flavors, but import runs ACP
+    // prepare/verify then attaches an empty-message HAPI row (resume owns scrollback).
+    app.route('/api', createCursorLocalSessionRoutes({
+        store: options.store,
+        getSyncEngine: options.getSyncEngine
     }))
     app.route('/api', createPushRoutes(options.store, options.vapidPublicKey))
     app.route('/api', createDevicesRoutes(options.store))

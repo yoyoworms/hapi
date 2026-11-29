@@ -6,6 +6,7 @@ import type {
 } from '@hapi/protocol/apiTypes'
 
 import { ApiError, type ApiClient } from '@/api/client'
+import { safeCopyToClipboard } from '@/lib/clipboard'
 import { InfoIcon } from '@/components/icons'
 import { useTranslation } from '@/lib/use-translation'
 
@@ -464,7 +465,7 @@ export function CodexAccountSelector(props: {
                         <button
                             type="button"
                             className="rounded-md border border-[var(--app-border)] bg-[var(--app-bg)] px-3 py-1.5 font-mono text-base font-semibold tracking-wider text-[var(--app-fg)]"
-                            onClick={() => void navigator.clipboard.writeText(loginFlow.userCode)}
+                            onClick={() => void safeCopyToClipboard(loginFlow.userCode).catch(() => {})}
                             title={t('button.copy')}
                         >
                             {loginFlow.userCode}
