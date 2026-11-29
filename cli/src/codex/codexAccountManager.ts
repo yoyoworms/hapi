@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { chmod, copyFile, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { chmod, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream, existsSync } from 'node:fs';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { homedir } from 'node:os';
 import { basename, isAbsolute, join, relative, resolve } from 'node:path';
 
@@ -257,6 +259,86 @@ function parseTomlString(value: string): string | null {
         return typeof parsed === 'string' ? parsed : null;
     } catch {
         return null;
+    }
+}
+
+async function readCodexModelProvider(homeDir: string): Promise<string> {
+    const contents = await readFile(join(homeDir, 'config.toml'), 'utf8').catch(() => '');
+    for (const line of contents.split(/\r?\n/u)) {
+        const trimmed = line.trim();
+        if (trimmed.startsWith('[')) break;
+        const equalsIndex = line.indexOf('=');
+        if (equalsIndex < 0 || line.slice(0, equalsIndex).trim() !== 'model_provider') continue;
+        return parseTomlString(line.slice(equalsIndex + 1)) ?? 'openai';
+    }
+    return 'openai';
+}
+
+async function readJsonlHeader(path: string): Promise<{
+    line: Buffer;
+    remainderOffset: number;
+    hasNewline: boolean;
+}> {
+    const file = await open(path, 'r');
+    const chunks: Buffer[] = [];
+    let position = 0;
+    try {
+        while (true) {
+            const buffer = Buffer.allocUnsafe(64 * 1024);
+            const { bytesRead } = await file.read(buffer, 0, buffer.length, position);
+            if (bytesRead === 0) {
+                return { line: Buffer.concat(chunks), remainderOffset: position, hasNewline: false };
+            }
+            const chunk = buffer.subarray(0, bytesRead);
+            const newlineIndex = chunk.indexOf(0x0a);
+            if (newlineIndex >= 0) {
+                chunks.push(Buffer.from(chunk.subarray(0, newlineIndex)));
+                return {
+                    line: Buffer.concat(chunks),
+                    remainderOffset: position + newlineIndex + 1,
+                    hasNewline: true
+                };
+            }
+            chunks.push(Buffer.from(chunk));
+            position += bytesRead;
+        }
+    } finally {
+        await file.close();
+    }
+}
+
+async function copyTranscriptForProvider(
+    sourcePath: string,
+    temporaryPath: string,
+    modelProvider: string
+): Promise<void> {
+    try {
+        const header = await readJsonlHeader(sourcePath);
+        const metadata = asRecord(JSON.parse(header.line.toString('utf8')));
+        const payload = asRecord(metadata?.payload);
+        if (metadata?.type !== 'session_meta' || !payload) {
+            throw new Error('Codex rollout is missing session metadata');
+        }
+        if (payload.model_provider === modelProvider) {
+            await pipeline(
+                createReadStream(sourcePath),
+                createWriteStream(temporaryPath, { flags: 'wx', mode: 0o600 })
+            );
+            return;
+        }
+
+        payload.model_provider = modelProvider;
+        async function* contents() {
+            yield Buffer.from(`${JSON.stringify(metadata)}${header.hasNewline ? '\n' : ''}`);
+            yield* createReadStream(sourcePath, { start: header.remainderOffset });
+        }
+        await pipeline(
+            Readable.from(contents()),
+            createWriteStream(temporaryPath, { flags: 'wx', mode: 0o600 })
+        );
+    } catch (error) {
+        await rm(temporaryPath, { force: true }).catch(() => {});
+        throw error;
     }
 }
 
@@ -807,7 +889,8 @@ export class CodexAccountManager {
         await mkdir(destinationDirectory, { recursive: true, mode: 0o700 });
         const destinationPath = join(destinationDirectory, basename(sourcePath));
         const temporaryPath = `${destinationPath}.${process.pid}.${randomUUID()}.tmp`;
-        await copyFile(sourcePath, temporaryPath);
+        const targetModelProvider = await readCodexModelProvider(target.homeDir);
+        await copyTranscriptForProvider(sourcePath, temporaryPath, targetModelProvider);
         await chmod(temporaryPath, 0o600).catch(() => {});
         await rename(temporaryPath, destinationPath);
         return { resumePath: destinationPath, sourceAccount: source };

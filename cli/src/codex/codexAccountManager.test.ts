@@ -21,12 +21,19 @@ describe('CodexAccountManager account switching', () => {
         const sessionId = '01a0bd50-353d-79e0-a650-0561d673515f';
         const sourceHomeDir = join(rootDir, 'codex-accounts', sourceAccountId);
         const targetHomeDir = join(rootDir, 'codex-accounts', targetAccountId);
-        const transcriptContents = '{"thread_id":"01a0bd50-353d-79e0-a650-0561d673515f"}\n';
+        const sessionMeta = {
+            type: 'session_meta',
+            payload: { id: sessionId, model_provider: 'openai', custom: 'preserve' }
+        };
+        const historyLine = '{"type":"turn_context","payload":{"value":"preserve"}}';
+        const transcriptContents = `${JSON.stringify(sessionMeta)}\n${historyLine}\n`;
 
         await mkdir(join(sourceHomeDir, 'archived_sessions'), { recursive: true });
         await mkdir(join(targetHomeDir, 'sessions'), { recursive: true });
         await writeFile(join(sourceHomeDir, 'api-key'), 'source-test-api-key');
         await writeFile(join(targetHomeDir, 'api-key'), 'test-api-key');
+        await writeFile(join(sourceHomeDir, 'config.toml'), 'model_provider = "openai"\n');
+        await writeFile(join(targetHomeDir, 'config.toml'), 'model_provider = "hapi_endpoint"\n');
         await writeFile(
             join(rootDir, 'codex-accounts.json'),
             JSON.stringify({
@@ -64,6 +71,15 @@ describe('CodexAccountManager account switching', () => {
         });
         expect(result.resumePath).toContain(join(targetHomeDir, 'sessions', 'hapi-migrated', sessionId));
         expect(result.resumePath).not.toBeNull();
-        expect(await readFile(result.resumePath!, 'utf8')).toBe(transcriptContents);
+        const migratedContents = await readFile(result.resumePath!, 'utf8');
+        const [migratedHeader, ...migratedHistory] = migratedContents.trimEnd().split('\n');
+        expect(JSON.parse(migratedHeader!).payload).toMatchObject({
+            id: sessionId,
+            model_provider: 'hapi_endpoint',
+            custom: 'preserve'
+        });
+        expect(migratedHistory.join('\n')).toBe(historyLine);
+        expect(await readFile(join(sourceHomeDir, 'archived_sessions', `${sessionId}.jsonl`), 'utf8'))
+            .toBe(transcriptContents);
     });
 });
