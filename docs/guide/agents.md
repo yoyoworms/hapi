@@ -438,6 +438,13 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   composer. Stop sends `session/cancel`, which also ends open tool calls; a
   prompt stopped before agy answered anything also goes back to the composer.
 
+  Native background tasks can finish after an ACP prompt has ended. HAPI
+  monitors only the current agy conversation's native transcript and forwards
+  its completed background reports automatically, without another user message
+  or an extra model request. Reports already shown are not repeated when agy
+  replays them at the next prompt. Resuming starts at the transcript's end, so
+  historical reports are not replayed; Stop suppresses late background output.
+
   On ACP, **Steer** a queued message to add it to the running turn instead of
   waiting for the turn to end. HAPI sends it as another `session/prompt`; agy
   finishes any tool call already running, then continues the same turn with

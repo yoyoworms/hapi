@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
@@ -13,6 +14,7 @@ import agySteeredTurn from '@/agent/backends/acp/__fixtures__/agy-steered-turn.j
 import { AgySession } from './session';
 import * as agyNativeTitle from './agyNativeTitle';
 import type { AgyMode } from './types';
+import { agyBackgroundTranscriptPath } from './agyBackgroundTranscript';
 import {
     AgyAcpRemoteLauncher,
     addAgyUsage,
@@ -22,6 +24,25 @@ import {
 } from './agyAcpRemoteLauncher';
 import { generationTimeMs } from '@/agent/generationClock';
 
+const { buildHapiMcpBridgeMock, happyServerStopMock } = vi.hoisted(() => {
+    const stop = vi.fn();
+    return {
+        happyServerStopMock: stop,
+        buildHapiMcpBridgeMock: vi.fn(async () => ({
+            server: { url: 'http://127.0.0.1:43123/', stop },
+            mcpServers: {
+                hapi: {
+                    command: '/usr/local/bin/hapi',
+                    args: ['mcp', '--url', 'http://127.0.0.1:43123/', '--tools', 'change_title,display_image,display_video,display_media']
+                }
+            }
+        }))
+    };
+});
+
+vi.mock('@/codex/utils/buildHapiMcpBridge', () => ({
+    buildHapiMcpBridge: buildHapiMcpBridgeMock
+}));
 vi.mock('@/ui/ink/RemoteModeDisplay', () => ({ RemoteModeDisplay: () => null }));
 vi.mock('@/ui/logger', () => ({ logger: { debug: vi.fn(), warn: vi.fn(), info: vi.fn() } }));
 
@@ -33,6 +54,7 @@ class FakeAgyBackend {
     readonly setModeCalls: string[] = [];
     readonly setModelCalls: string[] = [];
     readonly resumeCalls: string[] = [];
+    resumeGate: Promise<void> | null = null;
     readonly cancelCalls: string[] = [];
     currentModelId = 'gemini-4-argon-medium';
     resumeError: Error | null = null;
@@ -53,13 +75,19 @@ class FakeAgyBackend {
         return true;
     }
     newSessionError: Error | null = null;
-    async newSession(): Promise<string> {
+    newSessionId = 'agy-conv-new';
+    readonly newSessionConfigs: Array<{ cwd: string; mcpServers: unknown[] }> = [];
+    readonly resumeSessionConfigs: Array<{ sessionId: string; cwd: string; mcpServers: unknown[] }> = [];
+    async newSession(config?: { cwd: string; mcpServers: unknown[] }): Promise<string> {
         this.calls.push('newSession');
+        if (config) this.newSessionConfigs.push(config);
         if (this.newSessionError) throw this.newSessionError;
-        return 'agy-conv-new';
+        return this.newSessionId;
     }
-    async resumeSession(config: { sessionId: string }): Promise<string> {
+    async resumeSession(config: { sessionId: string; cwd: string; mcpServers: unknown[] }): Promise<string> {
         this.resumeCalls.push(config.sessionId);
+        this.resumeSessionConfigs.push(config);
+        if (this.resumeGate) await this.resumeGate;
         if (this.resumeError) throw this.resumeError;
         return config.sessionId;
     }
@@ -255,7 +283,12 @@ function makeSession(sessionId: string | null = null) {
 function launch(
     session: AgySession,
     backends: FakeAgyBackend[],
-    opts: { cancelHardStopMs?: number; killSettleMs?: number; brainDir?: string } = {}
+    opts: {
+        cancelHardStopMs?: number;
+        killSettleMs?: number;
+        brainDir?: string;
+        backgroundTranscript?: { brainDir?: string; pollIntervalMs?: number };
+    } = {}
 ) {
     const created: FakeAgyBackend[] = [];
     const launcher = new AgyAcpRemoteLauncher(session, {
@@ -263,6 +296,7 @@ function launch(
         cancelHardStopMs: opts.cancelHardStopMs ?? 2_000,
         killSettleMs: opts.killSettleMs,
         brainDir: opts.brainDir,
+        backgroundTranscript: opts.backgroundTranscript,
         createBackend: () => {
             const backend = backends.shift() ?? new FakeAgyBackend();
             created.push(backend);
@@ -1559,6 +1593,401 @@ describe('AgyAcpRemoteLauncher questions', () => {
     });
 });
 
+describe('AgyAcpRemoteLauncher native background completion', () => {
+    const roots: string[] = [];
+    const sessions: ReturnType<typeof makeSession>[] = [];
+    const runs: Promise<unknown>[] = [];
+    const nativeLine = (step: number, type: string, content: string, extra: object = {}) =>
+        JSON.stringify({ step_index: step, type, content, status: 'DONE', ...extra }) + '\n';
+
+    async function setup() {
+        process.stdin.isTTY = false;
+        process.stdout.isTTY = false;
+        const brainDir = await mkdtemp(join(tmpdir(), 'hapi-agy-launcher-'));
+        roots.push(brainDir);
+        const context = makeSession();
+        sessions.push(context);
+        const backend = new FakeAgyBackend();
+        backend.newSessionId = 'c9e39844-7c61-4a62-bbda-9504f09cda3c';
+        const path = agyBackgroundTranscriptPath(backend.newSessionId, brainDir)!;
+        await mkdir(dirname(path), { recursive: true });
+        const start = () => {
+            const { run } = launch(context.session, [backend], { brainDir, backgroundTranscript: { brainDir, pollIntervalMs: 10 } });
+            runs.push(run);
+            return run;
+        };
+        return { ...context, backend, path, start };
+    }
+
+    afterEach(async () => {
+        for (const { queue } of sessions) queue.close();
+        await Promise.all(runs.splice(0));
+        for (const { session } of sessions.splice(0)) session.stopKeepAlive();
+        await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
+        vi.clearAllMocks();
+    });
+
+    it('publishes the completed report and ready notification while idle, with no extra prompt or duplicate on the next turn', async () => {
+        const { queue, client, backend, path, start } = await setup();
+        backend.promptScripts.push(async (update) => {
+            await writeFile(path, nativeLine(0, 'PLANNER_RESPONSE', 'STARTED'));
+            update({ type: 'text', text: 'STARTED' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        await appendFile(path, nativeLine(1, 'SYSTEM_MESSAGE', 'Task finished with result: OK') + nativeLine(2, 'PLANNER_RESPONSE', 'Background report'));
+        await vi.waitFor(() => expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'message', message: 'Background report', id: expect.stringContaining('agy-background:')
+        })));
+        expect(backend.prompts).toHaveLength(1);
+        expect(sessionEvents(client).filter((e) => (e as { type: string }).type === 'ready')).toHaveLength(2);
+        const answerCall = client.sendAgentMessage.mock.calls.findIndex(([m]) => (m as { message: string }).message === 'Background report');
+        expect(client.sendAgentMessage.mock.invocationCallOrder[answerCall]).toBeLessThan(client.sendSessionEvent.mock.invocationCallOrder.at(-1)!);
+        expect(client.keepAlive.mock.calls.at(-1)?.[0]).toBe(false);
+        expect(client.sendClaudeSessionMessage).toHaveBeenCalledWith(expect.objectContaining({ name: 'SYSTEM_MESSAGE' }));
+
+        backend.promptScripts.push(async (update) => {
+            // Actual AGY 1.5.8 replays this BEFORE echoing the new request.
+            update({ type: 'text', text: 'Background report', live: true, id: 'replay' });
+            update({ type: 'text', text: 'Background report', id: 'replay' });
+            backend.echo?.('next');
+            // A new intentional identical response must still be preserved.
+            update({ type: 'text', text: 'Background report' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('next', REVIEW, 'b');
+        await vi.waitFor(() => expect(backend.prompts).toHaveLength(2));
+        expect(client.sendAgentMessage.mock.calls.filter(([m]) => (m as { message: string }).message === 'Background report')).toHaveLength(2);
+    });
+
+    it('emits a native background reply once when the transcript tail and reactive replay race', async () => {
+        const { queue, client, backend, path, start } = await setup();
+        backend.promptScripts.push(async (update) => {
+            await writeFile(path, nativeLine(0, 'PLANNER_RESPONSE', 'STARTED'));
+            update({ type: 'text', text: 'STARTED' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+
+        const compactPath = join(dirname(path), 'transcript.jsonl');
+        const system = nativeLine(1, 'SYSTEM_MESSAGE', 'Task finished', { source: 'SYSTEM' });
+        const response = nativeLine(2, 'PLANNER_RESPONSE', 'The same final report.', { source: 'MODEL' });
+        await appendFile(path, system + response);
+        await writeFile(compactPath, system + response);
+
+        await vi.waitFor(() => expect(client.sendAgentMessage.mock.calls.filter(([message]) => (
+            (message as { message?: string }).message === 'The same final report.'
+        ))).toHaveLength(1));
+        await new Promise((resolve) => setTimeout(resolve, 80));
+        expect(client.sendAgentMessage.mock.calls.filter(([message]) => (
+            (message as { message?: string }).message === 'The same final report.'
+        ))).toEqual([[expect.objectContaining({
+            type: 'message',
+            message: 'The same final report.',
+            id: `agy-background:${backend.newSessionId}:2`
+        })]]);
+        queue.close();
+    });
+
+    it.each(['\n', '\r\n'])('retires only matching native background commands with %j newlines, including failures and duplicate completion notices', async (newline) => {
+        const { queue, client, backend, path, start } = await setup();
+        const snapshots = () => client.sendClaudeSessionMessage.mock.calls
+            .map(([message]) => message as { subtype?: string; tasks?: Array<{ task_id: string }> })
+            .filter((message) => message.subtype === 'background_tasks_changed');
+        const completion = (step: number, task: number, exitCode: number) => nativeLine(step, 'SYSTEM_MESSAGE',
+            `<SYSTEM_MESSAGE>\nTask id "${backend.newSessionId}/task-${task}" finished with result:\nCommand exited with code ${exitCode}.\n\nCommand output:\nDONE_${task}\n</SYSTEM_MESSAGE>`.replace(/\n/g, newline));
+        backend.promptScripts.push(async (update) => {
+            let transcript = '';
+            for (const task of [1, 2]) {
+                const args = { CommandLine: `check-${task}`, WaitMsBeforeAsync: 1000 };
+                transcript += nativeLine(task * 2 - 2, 'PLANNER_RESPONSE', '', {
+                    source: 'MODEL', tool_calls: [{ name: 'run_command', args }]
+                }) + nativeLine(task * 2 - 1, 'GENERIC',
+                    `Tool is running as a background task with task id: ${backend.newSessionId}/task-${task}`,
+                    { source: 'MODEL', status: 'RUNNING' });
+                update({ type: 'tool_call', id: `bg-${task}`, name: `check-${task}`, input: args,
+                    status: 'in_progress', nativeName: 'run_command', nativeArgs: args });
+            }
+            transcript += nativeLine(4, 'PLANNER_RESPONSE', 'STARTED', { source: 'MODEL' });
+            await writeFile(path, transcript);
+            await writeFile(join(dirname(path), 'transcript.jsonl'), transcript);
+            update({ type: 'text', text: 'STARTED' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(snapshots().at(-1)?.tasks?.map((task) => task.task_id)).toEqual(['bg-1', 'bg-2']));
+        // Only the full native log advances: the compact-log wakeup cannot
+        // retire these commands on behalf of the background tailer.
+        await appendFile(path, completion(5, 999, 0) + completion(6, 2, 2));
+        await vi.waitFor(() => expect(snapshots().at(-1)?.tasks?.map((task) => task.task_id)).toEqual(['bg-1']));
+        expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            callId: 'bg-2', is_error: true, output: { stdout: 'DONE_2', exit_code: 2 }
+        }));
+        await appendFile(path, completion(7, 2, 2) + completion(8, 1, 0) + nativeLine(9, 'PLANNER_RESPONSE', 'ALL DONE'));
+        await vi.waitFor(() => expect(snapshots().at(-1)?.tasks).toEqual([]));
+        expect(snapshots()).toHaveLength(3);
+        expect(client.sendAgentMessage.mock.calls.filter(([message]) => message.type === 'tool-call-result')).toHaveLength(4);
+        expect(backend.prompts).toHaveLength(1);
+    });
+
+    it.each(['DONE', 'ERROR'])('ends native background thinking after a %s swarm_wait batch without a final answer', async (status) => {
+        const { session, queue, client, backend, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        client.sendSessionEvent.mockClear();
+        await appendFile(path, nativeLine(0, 'SYSTEM_MESSAGE', 'worker finished')
+            + nativeLine(1, 'PLANNER_RESPONSE', '', { tool_calls: [
+                { name: 'post_message', args: { text: 'received' } },
+                { name: 'swarm_wait', args: { since: '2' } }
+            ] }) + nativeLine(2, 'GENERIC', 'posted'));
+        await vi.waitFor(() => expect(session.thinking).toBe(true));
+        expect(sessionEvents(client)).not.toContainEqual({ type: 'ready' });
+        await appendFile(path, nativeLine(3, 'GENERIC', 'waiting', { status }));
+        await vi.waitFor(() => expect(session.thinking).toBe(false));
+        expect(sessionEvents(client)).toContainEqual({ type: 'ready' });
+        expect(backend.prompts).toHaveLength(1);
+    });
+
+    it('keeps a completed native answer idle when a tool log arrives late, then handles the next wakeup', async () => {
+        const { session, queue, client, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        await appendFile(path, nativeLine(0, 'SYSTEM_MESSAGE', 'finished')
+            + nativeLine(2, 'PLANNER_RESPONSE', 'Done'));
+        await vi.waitFor(() => expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ message: 'Done' })));
+        expect(session.thinking).toBe(false);
+        await appendFile(path, nativeLine(1, 'GENERIC', 'late tool result'));
+        await vi.waitFor(() => expect(client.sendClaudeSessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'late tool result' })));
+        expect(session.thinking).toBe(false);
+        await appendFile(path, nativeLine(3, 'SYSTEM_MESSAGE', 'another task finished'));
+        await vi.waitFor(() => expect(session.thinking).toBe(true));
+        await appendFile(path, nativeLine(4, 'PLANNER_RESPONSE', 'Done again'));
+        await vi.waitFor(() => expect(session.thinking).toBe(false));
+    });
+
+    it('ends a mixed swarm_wait batch while retaining its confirmed background command', async () => {
+        const { session, queue, client, backend, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        await appendFile(path, nativeLine(0, 'SYSTEM_MESSAGE', 'worker finished')
+            + nativeLine(1, 'PLANNER_RESPONSE', '', { tool_calls: [
+                { name: 'run_command', args: { CommandLine: 'slow build' } },
+                { name: 'swarm_wait', args: { since: '2' } }
+            ] }) + nativeLine(2, 'GENERIC',
+                `Tool is running as a background task with task id: ${backend.newSessionId}/task-2`, { status: 'RUNNING' }));
+        await vi.waitFor(() => expect(session.thinking).toBe(true));
+        await appendFile(path, nativeLine(3, 'GENERIC', 'waiting'));
+        await vi.waitFor(() => expect(session.thinking).toBe(false));
+        expect(backend.cancelCalls).toEqual([]);
+    });
+
+    it('keeps ordinary completed tool batches busy until their actual final answer', async () => {
+        const { session, queue, client, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        client.sendSessionEvent.mockClear();
+        await appendFile(path, nativeLine(0, 'SYSTEM_MESSAGE', 'worker finished')
+            + nativeLine(1, 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'read_file', args: { Path: 'out.txt' } }] })
+            + nativeLine(2, 'READ_FILE', 'contents'));
+        await vi.waitFor(() => expect(client.sendClaudeSessionMessage).toHaveBeenCalledWith(expect.objectContaining({ name: 'READ_FILE' })));
+        expect(session.thinking).toBe(true);
+        expect(sessionEvents(client)).not.toContainEqual({ type: 'ready' });
+        await appendFile(path, nativeLine(3, 'PLANNER_RESPONSE', 'Verified'));
+        await vi.waitFor(() => expect(session.thinking).toBe(false));
+    });
+
+    it.each([false, true])('ends native background thinking after a failed planner response (compact log: %s)', async (compact) => {
+        const { session, queue, client, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        const notice = nativeLine(0, 'SYSTEM_MESSAGE', 'task finished', { source: 'SYSTEM' });
+        await appendFile(path, notice);
+        if (compact) await writeFile(join(dirname(path), 'transcript.jsonl'), notice);
+        await vi.waitFor(() => expect(session.thinking).toBe(true));
+        client.sendSessionEvent.mockClear();
+        const failure = nativeLine(1, 'PLANNER_RESPONSE', 'Model request failed', { status: 'ERROR', source: 'MODEL' });
+        await appendFile(path, failure);
+        if (compact) await appendFile(join(dirname(path), 'transcript.jsonl'), failure);
+        await vi.waitFor(() => expect(session.thinking).toBe(false));
+        expect(sessionEvents(client)).toContainEqual({ type: 'ready' });
+    });
+
+    it('does not let a delayed full transcript restart a wakeup already settled from the compact transcript', async () => {
+        const { session, queue, client, backend, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        await writeFile(join(dirname(path), 'transcript.jsonl'),
+            nativeLine(0, 'SYSTEM_MESSAGE', 'finished', { source: 'SYSTEM' })
+            + nativeLine(1, 'PLANNER_RESPONSE', 'Done', { source: 'MODEL' }));
+        await vi.waitFor(() => expect(backend.resumeCalls).toHaveLength(1));
+        await vi.waitFor(() => expect(session.thinking).toBe(false));
+        const readyCount = sessionEvents(client).length;
+        await appendFile(path, nativeLine(0, 'SYSTEM_MESSAGE', 'finished'));
+        await vi.waitFor(() => expect(client.sendClaudeSessionMessage).toHaveBeenCalledWith(expect.objectContaining({ name: 'SYSTEM_MESSAGE' })));
+        expect(session.thinking).toBe(false);
+        await appendFile(path, nativeLine(1, 'PLANNER_RESPONSE', 'Done'));
+        await vi.waitFor(() => expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ id: `agy-background:${backend.newSessionId}:1` })));
+        expect(sessionEvents(client)).toHaveLength(readyCount);
+    });
+
+    it('keeps a newer native wakeup busy while an older compact replay finishes resuming', async () => {
+        const { session, queue, client, backend, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        let releaseResume!: () => void;
+        backend.resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+        try {
+            await writeFile(join(dirname(path), 'transcript.jsonl'),
+                nativeLine(0, 'SYSTEM_MESSAGE', 'finished', { source: 'SYSTEM' })
+                + nativeLine(1, 'PLANNER_RESPONSE', 'Old wakeup done', { source: 'MODEL' }));
+            await vi.waitFor(() => expect(backend.resumeCalls).toHaveLength(1));
+            await appendFile(path, nativeLine(2, 'SYSTEM_MESSAGE', 'new worker finished')
+                + nativeLine(3, 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'read_file', args: { Path: 'new.txt' } }] }));
+            await vi.waitFor(() => expect(client.sendClaudeSessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'new worker finished' })));
+            client.sendSessionEvent.mockClear();
+            releaseResume();
+            await vi.waitFor(() => expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ message: 'Old wakeup done' })));
+            expect(session.thinking).toBe(true);
+            expect(sessionEvents(client)).not.toContainEqual({ type: 'ready' });
+            await appendFile(path, nativeLine(4, 'PLANNER_RESPONSE', 'New wakeup done'));
+            await vi.waitFor(() => expect(session.thinking).toBe(false));
+        } finally {
+            releaseResume();
+        }
+    });
+
+    it('settles a background task whose native completion is consumed during the next foreground turn', async () => {
+        const { queue, client, backend, path, start } = await setup();
+        const compactPath = join(dirname(path), 'transcript.jsonl');
+        backend.promptScripts.push(async (update) => {
+            const args = { CommandLine: 'check', WaitMsBeforeAsync: 1000 };
+            const transcript = nativeLine(0, 'PLANNER_RESPONSE', '', {
+                source: 'MODEL', tool_calls: [{ name: 'run_command', args }]
+            }) + nativeLine(1, 'GENERIC',
+                `Tool is running as a background task with task id: ${backend.newSessionId}/task-1`,
+                { source: 'MODEL', status: 'RUNNING' })
+                + nativeLine(2, 'PLANNER_RESPONSE', 'STARTED', { source: 'MODEL' });
+            await writeFile(compactPath, transcript);
+            await writeFile(path, transcript);
+            update({ type: 'tool_call', id: 'bg', name: 'check', input: args,
+                status: 'in_progress', nativeName: 'run_command', nativeArgs: args });
+            update({ type: 'text', text: 'STARTED' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        backend.promptScripts.push(async (update) => {
+            await appendFile(compactPath, nativeLine(3, 'SYSTEM_MESSAGE',
+                `<SYSTEM_MESSAGE>\nTask id "${backend.newSessionId}/task-1" finished with result:\nCommand exited with code 0.\n\nCommand output:\nFINISHED\n</SYSTEM_MESSAGE>`,
+                { source: 'SYSTEM' }) + nativeLine(4, 'PLANNER_RESPONSE', 'Finished', { source: 'MODEL' }));
+            update({ type: 'text', text: 'Finished' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        client.sendSessionEvent.mockClear();
+        queue.push('next', REVIEW, 'b');
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        expect(client.sendClaudeSessionMessage).toHaveBeenLastCalledWith(expect.objectContaining({
+            subtype: 'background_tasks_changed', tasks: []
+        }));
+        expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            callId: 'bg', output: { stdout: 'FINISHED', exit_code: 0 }
+        }));
+        expect(backend.prompts).toHaveLength(2);
+    });
+
+    it('does not lose a completion arriving after the raw answer but before ACP late-output drain ends', async () => {
+        const { queue, client, backend, path, start } = await setup();
+        backend.postResponseDrainMs = 150;
+        backend.promptScripts.push(async (update) => {
+            await writeFile(path, nativeLine(0, 'PLANNER_RESPONSE', 'STARTED'));
+            update({ type: 'text', text: 'STARTED' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(backend.processingMessage && !backend.promptInFlight).toBe(true), { interval: 5 });
+        await appendFile(path, nativeLine(1, 'SYSTEM_MESSAGE', 'finished') + nativeLine(2, 'PLANNER_RESPONSE', 'Fast completion'));
+        await vi.waitFor(() => expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ message: 'Fast completion' })));
+        expect(client.sendAgentMessage.mock.calls.filter(([m]) => (m as { message: string }).message === 'STARTED')).toHaveLength(1);
+        expect(sessionEvents(client).filter((e) => (e as { type: string }).type === 'ready')).toHaveLength(1);
+    });
+
+    it('publishes a background wakeup that lands before the ACP answer checkpoint', async () => {
+        const { queue, client, backend, path, start } = await setup();
+        backend.promptScripts.push(async (update) => {
+            // AGY may persist the native wakeup while the foreground ACP
+            // request is still producing its answer. onAnswered() checkpoints
+            // this same file, so the transcript tailer must classify the
+            // SYSTEM_MESSAGE segment before applying the covered offset.
+            await writeFile(path, nativeLine(0, 'SYSTEM_MESSAGE', 'finished before answer')
+                + nativeLine(1, 'PLANNER_RESPONSE', 'Background before answer'));
+            update({ type: 'text', text: 'Foreground answer' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            type: 'message', message: 'Background before answer', id: expect.stringContaining('agy-background:')
+        })));
+        expect(backend.prompts).toHaveLength(1);
+        expect(sessionEvents(client)).toContainEqual({ type: 'ready' });
+    });
+
+    it('cancels native background generation on Stop even with no foreground ACP request', async () => {
+        const { queue, client, backend, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        await appendFile(path, nativeLine(0, 'SYSTEM_MESSAGE', 'task finished'));
+        await vi.waitFor(() => expect(client.sendClaudeSessionMessage).toHaveBeenCalled());
+        expect(client.keepAlive.mock.calls.at(-1)?.[0]).toBe(true);
+        await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
+        expect(backend.cancelCalls).toEqual([backend.newSessionId]);
+        await appendFile(path, nativeLine(1, 'PLANNER_RESPONSE', 'Cancelled late report'));
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        expect(client.sendAgentMessage.mock.calls.some(([m]) => (m as { message: string }).message === 'Cancelled late report')).toBe(false);
+        expect(client.keepAlive.mock.calls.at(-1)?.[0]).toBe(false);
+    });
+
+    it('answers a native background question while idle, and cancels pending and late questions on Stop', async () => {
+        const { queue, client, backend, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        const question = {
+            sessionId: backend.newSessionId, toolCallId: 'background_question', message: 'Choose a color',
+            requestedSchema: { type: 'object', properties: {
+                q1: { type: 'string', title: 'Choose a color', oneOf: [{ const: '1', title: 'RED' }, { const: '2', title: 'BLUE' }] }
+            } }
+        };
+        const answer = backend.elicit(question);
+        await vi.waitFor(() => expect(agentState(client).requests).toHaveProperty('background_question'));
+        await client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({
+            id: 'background_question', approved: true, answers: { '0': ['BLUE'] }
+        });
+        await expect(answer).resolves.toEqual({ action: 'accept', content: { q1: '2' } });
+        const pending = backend.elicit({ ...question, toolCallId: 'background_pending' });
+        await vi.waitFor(() => expect(agentState(client).requests).toHaveProperty('background_pending'));
+        await client.rpcHandlerManager.handlers.get(RPC_METHODS.Abort)!();
+        await expect(pending).resolves.toEqual({ action: 'cancel' });
+        await expect(backend.elicit({ ...question, toolCallId: 'background_late' })).resolves.toEqual({ action: 'cancel' });
+        expect(agentState(client).requests ?? {}).toEqual({});
+    });
+});
+
 describe('AgyAcpRemoteLauncher tool cards', () => {
     const toolMessages = (client: ReturnType<typeof makeClient>) => client.sendAgentMessage.mock.calls
         .map(([message]) => message as Record<string, unknown>)
@@ -2383,5 +2812,65 @@ describe('AgyAcpRemoteLauncher questions (agy ask_question)', () => {
         } finally {
             rmSync(brainDir, { recursive: true, force: true });
         }
+    });
+
+    it('mounts the HAPI MCP bridge on both newSession and resumeSession and stops it on cleanup', async () => {
+        buildHapiMcpBridgeMock.mockClear();
+        happyServerStopMock.mockClear();
+
+        const { session: freshSession, queue: freshQueue, client: freshClient } = makeSession();
+        const freshBackend = new FakeAgyBackend();
+        const { run: freshRun } = launch(freshSession, [freshBackend]);
+
+        await vi.waitFor(() => expect(freshClient.emitSessionReady).toHaveBeenCalledOnce());
+        expect(buildHapiMcpBridgeMock).toHaveBeenCalledWith(freshClient, expect.objectContaining({
+            workingDirectory: '/tmp/agy-project',
+            skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' }
+        }));
+        expect(freshBackend.newSessionConfigs).toEqual([{
+            cwd: '/tmp/agy-project',
+            mcpServers: [{
+                name: 'hapi',
+                command: '/usr/local/bin/hapi',
+                args: ['mcp', '--url', 'http://127.0.0.1:43123/', '--tools', 'change_title,display_image,display_video,display_media'],
+                env: []
+            }]
+        }]);
+
+        freshQueue.close();
+        await freshRun;
+        expect(happyServerStopMock).toHaveBeenCalledOnce();
+
+        happyServerStopMock.mockClear();
+        const { session: resumedSession, queue: resumedQueue, client: resumedClient } = makeSession('agy-conv-existing');
+        const resumedBackend = new FakeAgyBackend();
+        const { run: resumedRun } = launch(resumedSession, [resumedBackend]);
+
+        await vi.waitFor(() => expect(resumedClient.emitSessionReady).toHaveBeenCalledOnce());
+        expect(resumedBackend.resumeSessionConfigs).toEqual([{
+            sessionId: 'agy-conv-existing',
+            cwd: '/tmp/agy-project',
+            mcpServers: [{
+                name: 'hapi',
+                command: '/usr/local/bin/hapi',
+                args: ['mcp', '--url', 'http://127.0.0.1:43123/', '--tools', 'change_title,display_image,display_video,display_media'],
+                env: []
+            }]
+        }]);
+
+        resumedQueue.close();
+        await resumedRun;
+        expect(happyServerStopMock).toHaveBeenCalledOnce();
+    });
+
+    it('stops the HAPI MCP bridge even when agy acp fails during startup', async () => {
+        happyServerStopMock.mockClear();
+        const { session } = makeSession();
+        const failingBackend = new FakeAgyBackend();
+        failingBackend.newSessionError = new Error('not signed in');
+
+        const { run } = launch(session, [failingBackend]);
+        await expect(run).rejects.toThrow(/Failed to start agy acp/);
+        expect(happyServerStopMock).toHaveBeenCalledOnce();
     });
 });

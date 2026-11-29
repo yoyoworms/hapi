@@ -5,7 +5,7 @@
  * bridge server and generating the MCP server configuration that Codex needs.
  */
 
-import { startHappyServer } from '@/claude/utils/startHappyServer';
+import { startHappyServer, type HapiDisplayedMedia } from '@/claude/utils/startHappyServer';
 import { getHappyCliCommand } from '@/utils/spawnHappyCLI';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { exportHapiSessionEnv } from '@/agent/hapiSessionEnv';
@@ -52,6 +52,7 @@ export interface HapiMcpBridgeOptions {
     enableChangeTitle?: boolean;
     enableLinkPr?: boolean;
     onChangeTitle?: (title: string) => void;
+    deferDisplayMedia?: (media: HapiDisplayedMedia) => boolean;
     /** Session project cwd for relative spawn_peer directories (Codex --cd aware). */
     workingDirectory?: string;
     enablePeerCollaboration?: boolean;
@@ -91,6 +92,7 @@ export async function buildHapiMcpBridge(
         enableChangeTitle: options.enableChangeTitle,
         enableLinkPr: options.enableLinkPr,
         onChangeTitle: options.onChangeTitle,
+        deferDisplayMedia: options.deferDisplayMedia,
         workingDirectory: options.workingDirectory ?? options.skillLookup?.workingDirectory,
         enablePeerCollaboration: options.enablePeerCollaboration,
         skillLookup: options.skillLookup

@@ -10,7 +10,8 @@ import { upsertSessionExternalRef } from '@/api/upsertSessionExternalRef'
 import { fetchGithubPrAwarenessEnabled } from '@/api/fetchGithubPrAwareness'
 import * as peerMessages from '@/modules/pingPeer/pingPeer'
 import * as peerSpawn from '@/modules/spawnPeer/spawnPeer'
-import { startHappyServer, toClaudeAllowedHapiMcpTools } from './startHappyServer'
+import { startHappyServer, toClaudeAllowedHapiMcpTools, type HapiDisplayedMedia } from './startHappyServer'
+import { getGeneratedImage } from '@/modules/common/generatedImages'
 
 vi.mock('@/api/upsertSessionExternalRef', () => ({
     upsertSessionExternalRef: vi.fn()
@@ -57,7 +58,11 @@ describe('startHappyServer skill_lookup', () => {
         await rm(sandboxDir, { recursive: true, force: true })
     })
 
-    async function connect(enableSkillLookup = true, enablePeerCollaboration = true): Promise<Client> {
+    async function connect(
+        enableSkillLookup = true,
+        enablePeerCollaboration = true,
+        deferDisplayMedia?: (media: HapiDisplayedMedia) => boolean
+    ): Promise<Client> {
         sendAgentMessage = vi.fn()
         const sessionClient = {
             sessionId: 'parent-id',
@@ -75,7 +80,7 @@ describe('startHappyServer skill_lookup', () => {
                 },
                 enablePeerCollaboration
             }
-            : { enablePeerCollaboration, enableLinkPr: false })
+            : { enablePeerCollaboration, enableLinkPr: false, deferDisplayMedia })
         stopServer = server.stop
 
         client = new Client(
@@ -425,6 +430,53 @@ describe('startHappyServer skill_lookup', () => {
         } finally {
             spawn.mockRestore()
         }
+    })
+
+    it.each([
+        { toolName: 'display_video', fileName: 'clip.mp4', mimeType: 'video/mp4', bytes: Buffer.from('\0\0\0\x14ftypisom') },
+        { toolName: 'display_image', fileName: 'image.png', mimeType: 'image/png', bytes: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]) },
+        { toolName: 'display_media', fileName: 'audio.wav', mimeType: 'audio/wav', bytes: Buffer.from('RIFFxxxxWAVE') }
+    ] as const)('registers $toolName media before deferring its card to the launcher', async ({ toolName, fileName, mimeType, bytes }) => {
+        const path = join(sandboxDir, fileName)
+        await writeFile(path, bytes)
+        const deferDisplayMedia = vi.fn((_media: HapiDisplayedMedia) => true)
+        const mcp = await connect(false, false, deferDisplayMedia)
+        const result = await mcp.callTool({ name: toolName, arguments: { path, title: 'Preview' } }) as ToolResult
+        expect(result.isError).toBe(false)
+        expect(deferDisplayMedia).toHaveBeenCalledExactlyOnceWith({
+            toolName, path, title: 'Preview',
+            message: {
+                type: 'generated_image', imageId: expect.any(String), fileName: `Preview.${fileName.split('.').at(-1)}`,
+                mimeType, source: { ingress: 'mcp', toolName }
+            }
+        })
+        const media = deferDisplayMedia.mock.calls[0][0]
+        expect(getGeneratedImage(media.message.imageId)?.content).toEqual(bytes)
+        expect(sendAgentMessage).not.toHaveBeenCalled()
+    })
+
+    it('sends the card immediately when the launcher declines to defer it', async () => {
+        const path = join(sandboxDir, 'clip.mp4')
+        await writeFile(path, Buffer.from('\0\0\0\x14ftypisom'))
+        const deferDisplayMedia = vi.fn(() => false)
+        const mcp = await connect(false, false, deferDisplayMedia)
+        const result = await mcp.callTool({ name: 'display_video', arguments: { path } }) as ToolResult
+        expect(result.isError).toBe(false)
+        expect(deferDisplayMedia).toHaveBeenCalledOnce()
+        expect(sendAgentMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+            type: 'generated-image', mimeType: 'video/mp4', source: { ingress: 'mcp', toolName: 'display_video' }
+        }))
+    })
+
+    it('never defers or emits a media card when registration fails', async () => {
+        const deferDisplayMedia = vi.fn(() => true)
+        const mcp = await connect(false, false, deferDisplayMedia)
+        const result = await mcp.callTool({
+            name: 'display_video', arguments: { path: join(sandboxDir, 'missing.mp4') }
+        }) as ToolResult
+        expect(result.isError).toBe(true)
+        expect(deferDisplayMedia).not.toHaveBeenCalled()
+        expect(sendAgentMessage).not.toHaveBeenCalled()
     })
 
     it('displays audio through display_media and emits a generated media message', async () => {

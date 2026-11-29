@@ -67,6 +67,8 @@ describe('buildHapiMcpBridge skill lookup config', () => {
             emitTitleSummary: undefined,
             enableChangeTitle: undefined,
             enableLinkPr: undefined,
+            onChangeTitle: undefined,
+            deferDisplayMedia: undefined,
             workingDirectory: '/repo',
             enablePeerCollaboration: true,
             skillLookup
@@ -90,6 +92,12 @@ describe('buildHapiMcpBridge skill lookup config', () => {
             session_job: { approval_mode: 'approve' },
             skill_lookup: { approval_mode: 'approve' }
         })
+    })
+
+    it('forwards the launcher media delivery hook to the HTTP MCP server', async () => {
+        const deferDisplayMedia = vi.fn(() => true)
+        await buildHapiMcpBridge(createClient(), { deferDisplayMedia })
+        expect(harness.startOptions).toMatchObject({ deferDisplayMedia })
     })
 
     it('prompts for link_pr so read-only mode still consults the permission handler', async () => {

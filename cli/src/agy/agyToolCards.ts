@@ -186,8 +186,15 @@ export function mapAgyToolCall(message: ToolCall): ToolCall {
             input = parseArguments(args.Arguments);
             break;
         }
-        default:
+        default: {
+            const mcpMatch = /^mcp_([A-Za-z0-9-]+)_(.+)$/.exec(message.nativeName);
+            if (mcpMatch) {
+                name = `mcp__${mcpMatch[1]}__${mcpMatch[2]}`;
+                input = args;
+                break;
+            }
             return message;
+        }
     }
 
     // An artifact plan must not leak the brain path through the title.
