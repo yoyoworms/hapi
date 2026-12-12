@@ -33,6 +33,14 @@ describe.skipIf(process.platform !== 'win32')('Windows native process snapshot',
         expect(table!.size).toBe(0)
     }, 20_000)
 
+    it('preserves other PIDs when a filtered batch includes a protected system process', async () => {
+        const table = await readWindowsProcessTable(15_000, [4, process.pid, 2147483647])
+        expect(table).not.toBeNull()
+        expect(table!.get(process.pid)?.marker).toMatch(/^\d{4}-\d\d-\d\dT/)
+        expect(table!.has(2147483647)).toBe(false)
+        expect(table!.has(4)).toBe(true)
+    }, 20_000)
+
     it('exits unsuccessfully when CIM fails instead of emitting a partial success table', () => {
         const script = "function Get-CimInstance { throw 'simulated CIM failure' }\n" + WINDOWS_PROCESS_TABLE_COMMAND
         expect(() => execFileSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], {
