@@ -740,7 +740,7 @@ export function advanceAgyTurnTranscriptCursor(
     return cursor;
 }
 
-function parseCompletedBackgroundTask(
+export function parseCompletedBackgroundTask(
     systemMessageContent: string | undefined,
     sessionId: string
 ): { taskId: string; body: string; exitCode?: number } | null {

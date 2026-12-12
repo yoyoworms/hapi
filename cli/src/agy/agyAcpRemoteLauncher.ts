@@ -44,6 +44,7 @@ import {
     inspectAgyReactiveSteps,
     isAgyTerminalToolBatch,
     inspectSyntheticBackgroundCommandMatch,
+    parseCompletedBackgroundTask,
     readAgyBackgroundCommandSteps,
     readAgyTranscriptStepsAfter,
     readLatestAgyTranscriptStepIndex,
@@ -894,6 +895,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     this.lastTranscriptStepIndex = Math.max(this.lastTranscriptStepIndex, inspection.latestStepIndex);
                     const wakeupFirstStepIndex = inspection.steps[0]?.step_index;
                     const live = this.usesLiveWakeupRendering();
+                    if (live) {
+                        for (const step of inspection.steps) {
+                            if (step.source !== 'SYSTEM' || step.type !== 'SYSTEM_MESSAGE') continue;
+                            this.noteSettledFromTranscript(parseCompletedBackgroundTask(step.content, acpSessionId)?.taskId);
+                        }
+                    }
                     // The live stream already rendered this wakeup: settle it before the
                     // transcript conversion would mirror its commands as synthetic ones.
                     if (live) await this.settleLiveWakeup();
@@ -915,7 +922,6 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     if (!this.backgroundCommands.some((entry) => entry.synthetic)) {
                         this.retainedAmbiguousCompletions.length = 0;
                     }
-                    if (!live) await this.advanceBackendCursor();
                     for (const msg of converted.messages) {
                         // Modern agy streams text and tool cards over ACP. Replay only
                         // registered MCP displays and completions of transcript-owned cards.
@@ -942,7 +948,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     // session/resume only aligns history for the next prompt;
                     // its latency must not leave the completed session spinning.
                     this.publishBackgroundThinking();
-                    await this.advanceBackendCursor();
+                    if (!live) await this.advanceBackendCursor();
                     this.publishBackgroundThinking();
                     return;
                 }
