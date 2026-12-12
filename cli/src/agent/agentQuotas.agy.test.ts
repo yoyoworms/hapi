@@ -12,7 +12,7 @@ vi.mock('./agentAvailability', () => ({
 }))
 vi.mock('@/utils/process', () => ({ killProcessByChildProcess: vi.fn(async () => true) }))
 
-import { probeAgyQuota } from './agentQuotas'
+import { _resetAgentQuotasCacheForTests, probeAgyQuota } from './agentQuotas'
 import { killProcessByChildProcess } from '@/utils/process'
 
 const usage = JSON.stringify({
@@ -43,15 +43,19 @@ function commandOutput(stdout: string, delayMs = 0) {
 
 describe('Antigravity background quota probes', () => {
     afterEach(() => {
+        _resetAgentQuotasCacheForTests()
         spawnMock.mockReset()
         vi.mocked(killProcessByChildProcess).mockClear()
         vi.useRealTimers()
     })
 
     it('queries usage and credits without starting the updater or changing the session environment', async () => {
-        spawnMock.mockImplementation((_command, args: string[]) => commandOutput(args[1] === '/usage'
-            ? usage
-            : JSON.stringify({ command: { name: 'credits', data: { remaining_credits: 1500 } } })))
+        spawnMock.mockImplementation((_command, args: string[]) => {
+            if (args[0] === 'models') return commandOutput('gemini-3-pro')
+            return commandOutput(args[1] === '/usage'
+                ? usage
+                : JSON.stringify({ command: { name: 'credits', data: { remaining_credits: 1500 } } }))
+        })
         const env = { AGY_CLI_DISABLE_AUTO_UPDATE: '0', SSH_TTY: '/dev/pts/1', HAPI_SESSION_ID: 'current-session' }
 
         const result = await probeAgyQuota(env)
@@ -63,6 +67,7 @@ describe('Antigravity background quota probes', () => {
         })])
         expect(result.creditsLabel).toBe('1,500 G1 credits')
         expect(spawnMock.mock.calls.map((call) => call[1])).toEqual([
+            ['models'],
             ['-p', '/usage', '--output-format', 'json'],
             ['-p', '/credits', '--output-format', 'json']
         ])
@@ -80,6 +85,7 @@ describe('Antigravity background quota probes', () => {
 
     it('keeps usage available when the optional credits command cannot start', async () => {
         spawnMock.mockImplementation((_command, args: string[]) => {
+            if (args[0] === 'models') return commandOutput('gemini-3-pro')
             if (args[1] === '/credits') throw new Error('Credits unavailable')
             return commandOutput(usage)
         })
@@ -91,13 +97,17 @@ describe('Antigravity background quota probes', () => {
 
     it('allows slow AGY startup beyond five seconds while keeping a bounded timeout', async () => {
         vi.useFakeTimers()
-        spawnMock.mockImplementation(() => commandOutput(usage, 9_000))
+        spawnMock.mockImplementation((_command, args: string[]) => args[0] === 'models'
+            ? commandOutput('gemini-3-pro')
+            : commandOutput(usage, 9_000))
         const result = probeAgyQuota({})
         await vi.advanceTimersByTimeAsync(9_000)
         expect((await result).status).toBe('ok')
         expect(killProcessByChildProcess).not.toHaveBeenCalled()
 
-        spawnMock.mockImplementation(() => Object.assign(new EventEmitter(), {
+        spawnMock.mockImplementation((_command, args: string[]) => args[0] === 'models'
+            ? commandOutput('gemini-3-pro')
+            : Object.assign(new EventEmitter(), {
             stdout: new EventEmitter(), stderr: new EventEmitter()
         }))
         const stalled = probeAgyQuota({})

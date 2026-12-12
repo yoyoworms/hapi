@@ -959,6 +959,16 @@ if (isReconnect) {
                     timeout: 15_000
                 }
             )
+            // Keep process-wide hub prefs in sync with live GET fields (same as ApiClient.getSession).
+            const policy = response.data?.agentTitlePolicy
+            if (policy === 'name_once' || policy === 'allow_rename') {
+                const { applyHubAgentTitlePolicy } = await import('@/modules/common/agentTitlePolicy')
+                applyHubAgentTitlePolicy(policy)
+            }
+            if (typeof response.data?.sessionSummaryContract === 'boolean') {
+                const { applyHubSessionSummaryContract } = await import('@/modules/common/sessionSummaryInstruction')
+                applyHubSessionSummaryContract(response.data.sessionSummaryContract)
+            }
             const session = response.data?.session
             if (!session || typeof session.metadataVersion !== 'number') return false
             if (session.metadata !== null && !MetadataSchema.safeParse(session.metadata).success) return false
@@ -1109,7 +1119,14 @@ if (isReconnect) {
         await this.backfillInFlight
     }
 
-    sendClaudeSessionMessage(body: RawJSONLines): void {
+    /**
+     * Project a Claude transcript row to the hub.
+     * @param opts.nativeChainIds When true, copy uuid/parentUuid into message
+     *   meta for cold resume (#2853). Only pass for rows read from Claude's
+     *   native JSONL — SDK-converted rows use generated IDs that must not be
+     *   stored as native chain identity.
+     */
+    sendClaudeSessionMessage(body: RawJSONLines, opts?: { nativeChainIds?: boolean }): void {
         let content: MessageContent
         // Preserve transcript time for agent output and genuine local input.
         // Replaying a historical user row must not promote the session as if
@@ -1131,7 +1148,18 @@ if (isReconnect) {
                 },
                 meta: {
                     sentFrom: 'cli',
-                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {})
+                    ...(isTranscriptEcho ? { isTranscriptEcho: true } : {}),
+                    // Declared on MessageMetaSchema — Zod would strip undeclared keys.
+                    ...(opts?.nativeChainIds === true && typeof body.uuid === 'string'
+                        ? { uuid: body.uuid }
+                        : {}),
+                    ...(opts?.nativeChainIds === true && 'parentUuid' in body
+                        ? {
+                            parentUuid: typeof body.parentUuid === 'string'
+                                ? body.parentUuid
+                                : null
+                        }
+                        : {})
                 }
             }
         } else {
@@ -1393,7 +1421,10 @@ if (isReconnect) {
         }, 'droppable')
     }
 
-    emitMessagesConsumed(localIds: string[], options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean }): void {
+    emitMessagesConsumed(
+        localIds: string[],
+        options?: { clearQueuedThinkingGrace?: boolean; steered?: boolean; maintenance?: boolean }
+    ): void {
         if (localIds.length === 0) return
         // `clearQueuedThinkingGrace` is an opt-in signal for the hub to drop
         // the 15s queued-thinking grace immediately. Only synchronous handlers
@@ -1401,11 +1432,15 @@ if (isReconnect) {
         // inside `onUserMessage`) should set it — normal queue drains still
         // need the grace so the spinner doesn't flicker between drain and
         // backend.prompt start.
+        // `maintenance` is a separate axis from the grace: it says this
+        // acknowledgement consumed a COMMAND rather than delivering a prompt,
+        // so the hub must not read it as an answer to a blocked report (#1717).
         const payload: {
             sid: string
             localIds: string[]
             clearQueuedThinkingGrace?: boolean
             steered?: boolean
+            maintenance?: boolean
         } = {
             sid: this.sessionId,
             localIds
@@ -1415,6 +1450,9 @@ if (isReconnect) {
         }
         if (options?.steered) {
             payload.steered = true
+        }
+        if (options?.maintenance) {
+            payload.maintenance = true
         }
         this.emitOrQueue(() => this.socket.emit('messages-consumed', payload))
     }

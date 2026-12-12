@@ -75,6 +75,13 @@ export const PEER_WAKE_PARAM_DESCRIPTION =
 export const PEER_WAIT_FOR_REPLY_PARAM_DESCRIPTION =
     'Post the peer\'s reply into this session when its turn ends (default false). End your turn after calling; do not poll.'
 
+/** Zod `.describe` for ping_peer / spawn_peer `replyVia`. */
+export const PEER_REPLY_VIA_PARAM_DESCRIPTION =
+    'Where the peer\'s reply is awaited when it finishes its turn. ' +
+    '"hub": the hub posts the reply into this session (any agent flavor; survives restarts; needs HAPI_SESSION_ID). ' +
+    '"caller": this session\'s hapi process watches the peer and posts the reply (same as waitForReply; only for agents that report a turn\'s end). ' +
+    'Overrides waitForReply. End your turn after calling; do not poll.'
+
 /** Zod `.describe` for list_peers `includeInactive`. */
 export const LIST_PEERS_INCLUDE_INACTIVE_PARAM_DESCRIPTION =
     'Also list inactive sessions (default false: active only). Inactive rows are history, not recipients.'
@@ -203,19 +210,6 @@ export function normalizeSessionIdPrefix(raw: string): string {
     return ids.length === 1 ? ids[0]! : ''
 }
 
-export type SessionCitationSteerTools = {
-    /** Flavor-specific inspect tool name, e.g. `mcp__hapi__inspect_peer`. */
-    inspectTool: string
-    /** Flavor-specific ping tool name, e.g. `mcp__hapi__ping_peer`. */
-    pingTool?: string
-    /** Flavor-specific discovery tool when no citation is available. */
-    listPeersTool?: string
-    /** Flavor-specific spawn-with-remit tool, e.g. `mcp__hapi__spawn_peer`. */
-    spawnTool?: string
-    /** Set false for the normal low-interruption mode. */
-    enabled?: boolean
-}
-
 /** How citations look when pasted, and that they are not files. */
 const SESSION_CITATION_STEER =
     '/sessions/<id> (bare, linked, or in a copied reference) is another HAPI session, not a file'
@@ -232,13 +226,56 @@ export const SESSION_CITATION_DISABLED_STEER =
     'ask the user to paste the relevant context from that session instead.'
 
 /**
+ * Tool names the citation steer may mention. Only `inspectTool` is required —
+ * upstream stock prompts pass that alone. Optional fields let richer callers
+ * (and future peer-discovery tools) append short pointers without turning the
+ * helper into a competing rewrite, and without breaking inspect-only call sites.
+ */
+export type SessionCitationSteerTools = {
+    /** Flavor-specific inspect tool name, e.g. `mcp__hapi__inspect_peer`. */
+    inspectTool: string
+    /** Flavor-specific ping tool name, e.g. `mcp__hapi__ping_peer`. */
+    pingTool?: string
+    /** Flavor-specific discovery tool when no citation is available. */
+    listPeersTool?: string
+    /** Flavor-specific spawn-with-remit tool, e.g. `mcp__hapi__spawn_peer`. */
+    spawnTool?: string
+    /** Set false for the normal low-interruption mode. */
+    enabled?: boolean
+    /** Keyword inventory beyond list_peers recency (name/path/agentSessionId). */
+    searchPeersTool?: string
+    /** Transcript / tool-output fleet search (not titles). */
+    searchContentTool?: string
+}
+
+/**
  * Always-on system-prompt pointer. Every session pays for it, so it says only
  * what an agent must know before it reads a peer tool's description (agents may
  * list MCP tools by name only). Usage rules belong in the tool descriptions.
+ *
+ * Inspect-only output stays short (≤300). Optional tool fields append brief
+ * pointers when present; they do not pull deliveryMode / wake rules into the
+ * always-on prompt.
  */
 export function buildSessionCitationSteerInstruction(tools: SessionCitationSteerTools): string {
     if (tools.enabled === false) {
         return 'HAPI peer collaboration is disabled for this session by default. Treat citations as context only; do not discover, inspect, message, resume, pause, reassign, or recruit existing sessions unless the user explicitly enables collaboration and names the target and purpose.'
     }
-    return `${SESSION_CITATION_STEER}: read it with ${tools.inspectTool}. ${PEER_CONTACT_SUMMARY}`
+    let text = `${SESSION_CITATION_STEER}: read it with ${tools.inspectTool}. ${PEER_CONTACT_SUMMARY}`
+    if (tools.pingTool) {
+        text += ` Call "${tools.pingTool}" with sessionIdPrefix=<id> and a message to nudge or hand off.`
+    }
+    if (tools.listPeersTool) {
+        text += ` To find a peer without a citation, call "${tools.listPeersTool}".`
+    }
+    if (tools.searchPeersTool) {
+        text += ` To find quiet sessions by keyword, call "${tools.searchPeersTool}".`
+    }
+    if (tools.searchContentTool) {
+        text += ` To search transcript text across sessions, call "${tools.searchContentTool}".`
+    }
+    if (tools.spawnTool) {
+        text += ` To spawn a peer with a remit, call "${tools.spawnTool}".`
+    }
+    return text
 }

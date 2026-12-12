@@ -319,6 +319,16 @@ export function createMachinesRoutes(
                 ? resolved.effort
                 : undefined
 
+        // Groups are two levels. A member's spawn joins the member's own group,
+        // so the stored leader is never itself a member. Grouping is display
+        // only: a parent this namespace cannot see leaves the session ungrouped.
+        const parentSession = parsed.data.parentSessionId
+            ? engine.getSessionByNamespace(parsed.data.parentSessionId, namespace)
+            : undefined
+        const groupLeaderId = parentSession
+            ? parentSession.metadata?.groupLeaderId ?? parentSession.id
+            : undefined
+
         const result = await engine.spawnSession(
             machineId,
             parsed.data.directory,
@@ -340,7 +350,9 @@ export function createMachinesRoutes(
             parsed.data.sandbox,
             parsed.data.continueLatest,
             parsed.data.codexAccountId,
-            parsed.data.codexSourceAccountId
+            parsed.data.codexSourceAccountId,
+            undefined, // resumeSessionAt
+            groupLeaderId
         )
         return c.json(result)
     })

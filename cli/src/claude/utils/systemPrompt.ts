@@ -1,29 +1,31 @@
 import { trimIdent } from "@/utils/trimIdent";
 import { buildSessionCitationSteerInstruction, SESSION_CITATION_DISABLED_STEER } from "@hapi/protocol/sessionCitation";
 import { isPeerToolsDisabled } from "@/modules/common/peerTools";
+import { buildAgentTitleSteer, isNameOnceAgentTitlePolicy } from "@/modules/common/agentTitlePolicy";
 import { shouldIncludeCoAuthoredBy } from "./claudeSettings";
 import { withSessionJobInstruction } from "@/modules/common/sessionJobInstruction";
 import { withSessionSummaryInstruction } from "@/modules/common/sessionSummaryInstruction";
 import { buildTitleInstruction } from "@/modules/common/titleInstruction";
+
 import { isPeerCollaborationEnabled } from "@/modules/common/peerCollaboration";
 
-
-/**
- * Base system prompt shared across all configurations
- */
-
-function buildBaseSystemPrompt(env: NodeJS.ProcessEnv = process.env): string {
-    return trimIdent(`
-    ${buildTitleInstruction('mcp__hapi__change_title')}
-    ${isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
+function buildPeerSteer(env: NodeJS.ProcessEnv = process.env): string {
+    return isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
         inspectTool: 'mcp__hapi__inspect_peer',
         pingTool: 'mcp__hapi__ping_peer',
         listPeersTool: 'mcp__hapi__list_peers',
         spawnTool: 'mcp__hapi__spawn_peer',
         enabled: isPeerCollaborationEnabled(env),
+    });
+}
 
-    })}
-`);
+function buildBaseSystemPrompt(env: NodeJS.ProcessEnv = process.env): string {
+    return trimIdent(`
+        ${isNameOnceAgentTitlePolicy(env)
+            ? buildAgentTitleSteer('mcp__hapi__change_title', env)
+            : buildTitleInstruction('mcp__hapi__change_title')}
+        ${buildPeerSteer(env)}
+    `);
 }
 
 /**
@@ -42,13 +44,14 @@ const CO_AUTHORED_CREDITS = (() => trimIdent(`
 /**
  * Resolve the Claude append-system-prompt text.
  * Co-Authored-By is read once from Claude settings; session-summary contract
- * is resolved at call time so hub toggle / env apply after session bootstrap.
+ * and agent title policy are resolved at call time so hub toggle / env apply
+ * after session bootstrap.
  */
-export function getSystemPrompt(): string {
-    const BASE_SYSTEM_PROMPT = buildBaseSystemPrompt();
+export function getSystemPrompt(env: NodeJS.ProcessEnv = process.env): string {
     const includeCoAuthored = shouldIncludeCoAuthoredBy();
+    const basePrompt = buildBaseSystemPrompt(env);
     const base = includeCoAuthored
-        ? BASE_SYSTEM_PROMPT + '\n\n' + CO_AUTHORED_CREDITS
-        : BASE_SYSTEM_PROMPT;
-    return withSessionSummaryInstruction(withSessionJobInstruction(base));
+        ? basePrompt + '\n\n' + CO_AUTHORED_CREDITS
+        : basePrompt;
+    return withSessionSummaryInstruction(withSessionJobInstruction(base), env);
 }

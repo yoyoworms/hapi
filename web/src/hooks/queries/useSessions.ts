@@ -1,9 +1,10 @@
 import { useContext } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { compareSessionSummaries, mergeReadState } from '@hapi/protocol'
+import { compareSessionSummaries } from '@hapi/protocol'
 import type { ApiClient } from '@/api/client'
 import type { SessionsResponse, SessionSummary } from '@/types/api'
 import { queryKeys } from '@/lib/query-keys'
+import { reconcileDelayedListSession } from '@/lib/sessionPatch'
 import { reconcileAttachedJobsFromCache } from './reconcileAttachedJobs'
 import { SessionListReadyContext } from './sessionListBootstrap'
 
@@ -45,14 +46,9 @@ export function useSessions(api: ApiClient | null, options: UseSessionsOptions =
             const cached = new Map(current?.sessions.map(s => [s.id, s]))
             const withClocks: SessionsResponse = {
                 ...response,
-                sessions: response.sessions.map(session => {
-                    const prior = cached.get(session.id)
-                    return { ...session,
-                        lastUserMessageAt: Math.max(prior?.lastUserMessageAt ?? 0, session.lastUserMessageAt ?? 0) || undefined,
-                        contentRevision: Math.max(prior?.contentRevision ?? 0, session.contentRevision ?? 0),
-                        readState: mergeReadState(prior?.readState, session.readState)
-                    }
-                }).sort(compareSessionSummaries)
+                sessions: response.sessions
+                    .map(session => reconcileDelayedListSession(cached.get(session.id), session))
+                    .sort(compareSessionSummaries)
             }
             return reconcileAttachedJobsFromCache(withClocks, current)
         },

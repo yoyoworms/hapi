@@ -8,57 +8,59 @@
 import { trimIdent } from '@/utils/trimIdent';
 import { buildSessionCitationSteerInstruction, SESSION_CITATION_DISABLED_STEER } from '@hapi/protocol/sessionCitation';
 import { isPeerToolsDisabled } from '@/modules/common/peerTools';
-import { HAPI_MCP_BRIDGE_PROMPT } from '@/modules/common/hapiMcpBridgePrompt';
+import { getHapiMcpBridgePrompt, HAPI_MCP_BRIDGE_PROMPT } from '@/modules/common/hapiMcpBridgePrompt';
 import { SKILL_LOOKUP_INSTRUCTION } from '@/modules/common/skillLookupInstruction';
 import { withSessionJobInstruction } from '@/modules/common/sessionJobInstruction';
 import { withSessionSummaryInstruction } from '@/modules/common/sessionSummaryInstruction';
+
 import { isPeerCollaborationEnabled } from '@/modules/common/peerCollaboration';
 
-/**
- * Title, peer, and skill instructions for OpenCode to call the HAPI MCP tools.
- */
-function buildTitleInstruction(env: NodeJS.ProcessEnv = process.env): string {
-    return trimIdent(`
-    ${HAPI_MCP_BRIDGE_PROMPT}
-    ${isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
+function buildPeerSteer(env: NodeJS.ProcessEnv = process.env): string {
+    return isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
         inspectTool: 'hapi_inspect_peer',
         pingTool: 'hapi_ping_peer',
         listPeersTool: 'hapi_list_peers',
         spawnTool: 'hapi_spawn_peer',
         enabled: isPeerCollaborationEnabled(env),
-    })}
-    ${SKILL_LOOKUP_INSTRUCTION}
-`);
+    });
 }
 
-export const TITLE_INSTRUCTION = buildTitleInstruction();
+/**
+ * Title, peer, and skill instructions for OpenCode to call the HAPI MCP tools.
+ * Default allow_rename text stays byte-stable; getTitleInstruction swaps under name_once.
+ */
+export const TITLE_INSTRUCTION = trimIdent(`
+    ${HAPI_MCP_BRIDGE_PROMPT}
+    ${buildPeerSteer()}
+    ${SKILL_LOOKUP_INSTRUCTION}
+`);
 
 export function getTitleInstruction(env: NodeJS.ProcessEnv = process.env): string {
-    return withSessionSummaryInstruction(withSessionJobInstruction(buildTitleInstruction(env)), env)
+    const body = trimIdent(`
+        ${getHapiMcpBridgePrompt(env)}
+        ${buildPeerSteer(env)}
+        ${SKILL_LOOKUP_INSTRUCTION}
+    `)
+    return withSessionSummaryInstruction(withSessionJobInstruction(body), env)
 }
 
 /**
  * Instruction prepended to native ACP session prompts. change_title rides the
  * same MCP bridge; manual titles take precedence over native ACP title sync.
  */
-function buildNativeToolInstruction(env: NodeJS.ProcessEnv = process.env): string {
-    return trimIdent(`
+export const OPENCODE_NATIVE_TOOL_INSTRUCTION = trimIdent(`
     ${HAPI_MCP_BRIDGE_PROMPT}
-    ${isPeerToolsDisabled(env) ? SESSION_CITATION_DISABLED_STEER : buildSessionCitationSteerInstruction({
-        inspectTool: 'hapi_inspect_peer',
-        pingTool: 'hapi_ping_peer',
-        listPeersTool: 'hapi_list_peers',
-        spawnTool: 'hapi_spawn_peer',
-        enabled: isPeerCollaborationEnabled(env),
-    })}
+    ${buildPeerSteer()}
     ${SKILL_LOOKUP_INSTRUCTION}
 `);
-}
-
-export const OPENCODE_NATIVE_TOOL_INSTRUCTION = buildNativeToolInstruction();
 
 export function getOpencodeNativeToolInstruction(env: NodeJS.ProcessEnv = process.env): string {
-    return withSessionSummaryInstruction(withSessionJobInstruction(buildNativeToolInstruction(env)), env)
+    const body = trimIdent(`
+        ${getHapiMcpBridgePrompt(env)}
+        ${buildPeerSteer(env)}
+        ${SKILL_LOOKUP_INSTRUCTION}
+    `)
+    return withSessionSummaryInstruction(withSessionJobInstruction(body), env)
 }
 
 /**
