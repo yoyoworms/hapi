@@ -7,13 +7,23 @@
 
 import psList from 'ps-list';
 import { killProcess } from '@/utils/process';
+import { listWindowsProcessesWithCommandLine } from '@/runner/orphanReap';
+
+async function listProcesses() {
+  // ps-list relies on an external fastlist executable on Windows. That asset
+  // is not available inside HAPI's compiled single-file CLI, so use the same
+  // CIM-backed process snapshot as orphan recovery instead.
+  return process.platform === 'win32'
+    ? listWindowsProcessesWithCommandLine()
+    : psList();
+}
 
 /**
  * Find all HAPI CLI processes (including current process)
  */
 export async function findAllHappyProcesses(): Promise<Array<{ pid: number, command: string, type: string }>> {
   try {
-    const processes = await psList();
+    const processes = await listProcesses();
     const allProcesses: Array<{ pid: number, command: string, type: string }> = [];
     
     for (const proc of processes) {
@@ -21,7 +31,9 @@ export async function findAllHappyProcesses(): Promise<Array<{ pid: number, comm
       const name = proc.name || '';
       
       // Check if it's a HAPI process
-      const isHappyBinary = name === 'hapi' || name === 'hapi.exe' || /\bhapi(\.exe)?\b/.test(cmd);
+      const normalizedName = name.toLowerCase();
+      const isHappyBinary = normalizedName === 'hapi' || normalizedName === 'hapi.exe' ||
+        (!normalizedName && /\bhapi(\.exe)?\b/i.test(cmd));
       // Dev mode: running via bun/node with src/index.ts (production uses compiled binary)
       const isDevMode = cmd.includes('src/index.ts');
       const isHappy = name.includes('happy') ||
@@ -98,7 +110,7 @@ export async function killRunawayHappyProcesses(): Promise<{ killed: number, err
       await new Promise(resolve => setTimeout(resolve, 1000));
 
       // Check if still alive
-      const processes = await psList();
+      const processes = await listProcesses();
       const stillAlive = processes.find(p => p.pid === pid);
       if (stillAlive) {
         console.log(`Process PID ${pid} ignored termination request, using force kill`);

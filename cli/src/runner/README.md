@@ -281,7 +281,7 @@ the built-in network relay protects traffic with WireGuard + TLS.
 
 ### Doctor Command
 
-`hapi doctor` uses `ps-list` to find HAPI processes:
+`hapi doctor` uses `ps-list` on POSIX and a CIM `Win32_Process` snapshot on Windows. The Windows path includes command lines and works in the compiled single-file CLI without `ps-list`'s external `fastlist` asset.
 - Production: matches `hapi` / `hapi.exe`
 - Development: matches `src/index.ts` (run via `bun`)
 - Categorizes by command args: runner, runner-spawned, user-session, doctor
