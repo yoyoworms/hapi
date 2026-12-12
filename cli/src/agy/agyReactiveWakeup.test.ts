@@ -22,6 +22,7 @@ import {
     convertAgyReactiveSteps,
     decodeAgyTranscriptArgs,
     inspectAgyReactiveSteps,
+    readAgyBackgroundCommandSteps,
     readAgyTranscriptStepsAfter,
     readLatestAgyTranscriptStepIndex,
     resolveAgyBackgroundTaskIds,
@@ -237,6 +238,47 @@ describe('agyReactiveWakeup pure helpers', () => {
         expect(inspectAgyReactiveSteps(steps, '/work', 160, 100, TIMINGS)).toEqual({ state: 'completed', steps, latestStepIndex: 1 });
         expect(advanceAgyTurnTranscriptCursor(steps, -1, new Map())).toBe(-1);
         expect(advanceAgyTurnTranscriptCursor(steps, -1, new Map([['Model request failed', 1]]))).toBe(1);
+    });
+
+    it.each([false, true])('reconciles command snapshots when the full log is ahead or behind (full ahead: %s)', (fullAhead) => {
+        const running: AgyTranscriptStep = {
+            step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'RUNNING',
+            content: 'Tool is running as a background task with task id: conv/task-1'
+        };
+        const done: AgyTranscriptStep = {
+            ...running, status: 'DONE', content: 'Command exited with code 0.\n\nCommand output:\nOK'
+        };
+        const planner: AgyTranscriptStep = {
+            step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+            tool_calls: [{ name: 'run_command', args: { CommandLine: '"check"' } }]
+        };
+        writeTranscript(tempBrainDir, 'conv', [
+            { ...planner }, { ...(fullAhead ? running : done) }
+        ], [
+            { ...planner }, { ...(fullAhead ? done : running) }
+        ]);
+        const commands: AgyOpenBackgroundCommand[] = [{ callId: 'live-command', afterStepIndex: 0, ordinalInTurn: 0 }];
+        resolveAgyBackgroundTaskIds(tempBrainDir, 'conv', commands);
+        expect(commands[0]?.stepIndex).toBe(2);
+        const steps = readAgyBackgroundCommandSteps(tempBrainDir, 'conv', 0);
+        expect(steps).toEqual([planner, done]);
+        const replay = convertAgyReactiveSteps('conv', steps, commands);
+        expect(replay.messages).toEqual([{
+            type: 'tool_result', id: 'live-command', status: 'completed',
+            output: { output: done.content, exit_code: 0 }
+        }]);
+        expect(commands).toEqual([]);
+    });
+
+    it('does not retire a background command for a detached receipt or an unrelated action', () => {
+        const commands: AgyOpenBackgroundCommand[] = [{ callId: 'live-command', stepIndex: 2 }];
+        expect(convertAgyReactiveSteps('conv', [{
+            step_index: 2, source: 'MODEL', type: 'GENERIC', status: 'DONE',
+            content: 'Tool is running as a background task with task id: conv/task-1'
+        }, {
+            step_index: 3, source: 'MODEL', type: 'GENERIC', status: 'ERROR', content: 'Unrelated failure'
+        }], commands).messages).toEqual([]);
+        expect(commands).toEqual([{ callId: 'live-command', stepIndex: 2 }]);
     });
 
     it('rejects unsafe session segments and decodes JSON-serialized transcript args', () => {
@@ -834,6 +876,34 @@ describe('agyReactiveWakeup pure helpers', () => {
             -1,
             new Map()
         )).toBe(3);
+
+        // Post-terminal SYSTEM_MESSAGE whose continuation was still streamed inside
+        // the same open ACP prompt advances past the streamed reply, while any
+        // subsequent unstreamed SYSTEM_MESSAGE remains preserved.
+        const postTerminalStreamedContinuation: AgyTranscriptStep[] = [
+            { step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: 'start' },
+            { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting on task.' },
+            { step_index: 2, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>Task timeout</SYSTEM_MESSAGE>' },
+            { step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', tool_calls: [{ name: 'read_file', args: { Path: '"a.ts"' } }] },
+            { step_index: 4, source: 'MODEL', type: 'GENERIC', status: 'DONE', content: 'ok' },
+            { step_index: 5, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>Task canceled</SYSTEM_MESSAGE>' },
+            { step_index: 6, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Final streamed answer.' }
+        ];
+        expect(advanceAgyTurnTranscriptCursor(
+            postTerminalStreamedContinuation,
+            -1,
+            new Map([['Waiting on task.', 1], ['Final streamed answer.', 1]])
+        )).toBe(6);
+
+        expect(advanceAgyTurnTranscriptCursor(
+            [
+                ...postTerminalStreamedContinuation,
+                { step_index: 7, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: '<SYSTEM_MESSAGE>Later wakeup</SYSTEM_MESSAGE>' },
+                { step_index: 8, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Autonomous reply.' }
+            ],
+            -1,
+            new Map([['Waiting on task.', 1], ['Final streamed answer.', 1]])
+        )).toBe(6);
     });
 });
 
@@ -2375,15 +2445,19 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         });
         const runPromise = launcher.launch();
 
-        // The turn-end cursor stops at the terminal planner (35), so right after
-        // the turn's ready the watcher replays 36-39 as a reactive wakeup.
+        // The turn-end cursor advances past 36-39 because their reply was already
+        // streamed over ACP, so the watcher does not replay them or emit a duplicate.
         const readyCount = () => client.sendSessionEvent.mock.calls
             .filter(([event]) => event.type === 'ready').length;
         queue.push('continue', { permissionMode: 'always-proceed' }, 'msg-1');
         await vi.waitFor(() => {
-            expect(backend.resumeCalls).toEqual([acp]);
-            expect(readyCount()).toBe(2);
+            expect(readyCount()).toBe(1);
         });
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        expect(backend.resumeCalls).toEqual([]);
+        expect(client.sendAgentMessage.mock.calls
+            .map(([msg]) => msg)
+            .filter((msg) => msg.type === 'message' && msg.message === 'Comparing the folders.')).toHaveLength(1);
         client.sendSessionEvent.mockClear();
 
         // task-38's single completion arrives in a later wakeup.
@@ -2410,7 +2484,7 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         );
 
         await vi.waitFor(() => {
-            expect(backend.resumeCalls).toEqual([acp, acp]);
+            expect(backend.resumeCalls).toEqual([acp]);
             expect(client.sendSessionEvent).toHaveBeenCalledWith({ type: 'ready' });
         });
 

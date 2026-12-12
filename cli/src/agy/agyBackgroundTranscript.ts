@@ -72,7 +72,9 @@ export class AgyBackgroundTranscript {
     private retiredStep = -1;
     private readonly seen = new Map<string, number>();
     private foregroundText = '';
+    private foregroundTurnOpen = false;
     private backgroundSegment = false;
+    private backgroundSegmentOverlappedForeground = false;
     private timer: ReturnType<typeof setInterval> | null = null;
     private reading: Promise<void> = Promise.resolve();
 
@@ -107,6 +109,8 @@ export class AgyBackgroundTranscript {
         this.suppressed = false;
         this.foregroundText = '';
         this.backgroundSegment = false;
+        this.backgroundSegmentOverlappedForeground = false;
+        this.foregroundTurnOpen = true;
     }
 
     observe(message: AgentMessage): void {
@@ -123,6 +127,7 @@ export class AgyBackgroundTranscript {
     async endTurn(): Promise<void> {
         this.paused = false;
         await this.flush();
+        this.foregroundTurnOpen = false;
     }
 
     /** Stop must suppress late native replies too, even with no ACP prompt open. */
@@ -250,15 +255,22 @@ export class AgyBackgroundTranscript {
         // deduplicated against the ACP text.
         if (entry.type === 'USER_INPUT' || entry.type === 'CONVERSATION_HISTORY') {
             this.backgroundSegment = false;
+            this.backgroundSegmentOverlappedForeground = false;
             return;
         }
-        if (entry.type === 'SYSTEM_MESSAGE') this.backgroundSegment = true;
+        if (entry.type === 'SYSTEM_MESSAGE') {
+            this.backgroundSegment = true;
+            this.backgroundSegmentOverlappedForeground = this.foregroundTurnOpen;
+        }
         if (endOffset <= this.coveredThrough && !this.backgroundSegment) return;
         // A final foreground response may be flushed to disk after the ACP
-        // answer. Suppress that delayed copy, but allow an identical genuine
-        // background reply following a new native system notification.
+        // answer. Suppress that delayed copy even when a native wakeup marker
+        // preceded it during the same prompt (agy can surface one completion
+        // over both ACP and its transcript). A later autonomous notification
+        // remains a distinct reply even when its text is identical.
         const text = entry.content?.replace(/\s+/g, ' ').trim();
-        if (entry.type === 'PLANNER_RESPONSE' && !this.backgroundSegment && text
+        if (entry.type === 'PLANNER_RESPONSE'
+            && (!this.backgroundSegment || this.backgroundSegmentOverlappedForeground) && text
             && this.foregroundText.replace(/\s+/g, ' ').includes(text)) return;
         entries.push(entry);
     }

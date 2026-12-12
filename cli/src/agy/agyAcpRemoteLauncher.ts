@@ -44,6 +44,7 @@ import {
     inspectAgyReactiveSteps,
     isAgyTerminalToolBatch,
     inspectSyntheticBackgroundCommandMatch,
+    readAgyBackgroundCommandSteps,
     readAgyTranscriptStepsAfter,
     readLatestAgyTranscriptStepIndex,
     resolveAgyBackgroundTaskIds,
@@ -413,6 +414,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     private backgroundTranscript: AgyBackgroundTranscript | null = null;
     private backgroundThinking = false;
     private backgroundSettledStepIndex = -1;
+    private backgroundReadyStepIndex = -1;
     private backgroundActivityStepIndex = -1;
     private backgroundPlanner: AgyTranscriptStep | null = null;
     private backgroundActions: AgyTranscriptStep[] = [];
@@ -936,10 +938,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                             agyRoundSummary(converted.usage, converted.durationMs, this.currentModelId, null, wakeupNumTurns)
                         );
                     }
-                    session.onThinkingChange(this.backgroundThinking);
-                    if (!this.backgroundThinking && session.queue.size() === 0 && !this.shouldExit) {
-                        session.sendSessionEvent({ type: 'ready' });
-                    }
+                    // Output and completion belong to the finished model turn.
+                    // session/resume only aligns history for the next prompt;
+                    // its latency must not leave the completed session spinning.
+                    this.publishBackgroundThinking();
+                    await this.advanceBackendCursor();
+                    this.publishBackgroundThinking();
                     return;
                 }
 
@@ -949,10 +953,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     this.pausedWakeupStepIndex = inspection.latestStepIndex;
                     if (this.usesLiveWakeupRendering()) await this.backend?.flushPendingMessageBuffers();
                     this.settleBackgroundThinkingThrough(inspection.latestStepIndex);
-                    session.onThinkingChange(this.backgroundThinking);
-                    if (!this.backgroundThinking && session.queue.size() === 0 && !this.shouldExit) {
-                        session.sendSessionEvent({ type: 'ready' });
-                    }
+                    this.publishBackgroundThinking();
                     return;
                 }
 
@@ -1493,6 +1494,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             if (this.turn === turn) this.turn = null;
             session.onThinkingChange(this.backgroundThinking);
             if (!this.backgroundThinking && session.queue.size() === 0 && !this.shouldExit) {
+                this.backgroundReadyStepIndex = this.backgroundSettledStepIndex;
                 session.sendSessionEvent({ type: 'ready' });
             }
         }
@@ -2239,7 +2241,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.emitBackgroundTasksSnapshot();
     }
 
-    /** Consume native completion notices even when a new prompt skips the idle wakeup. */
+    /** Consume native completion notices and terminal action updates independently of model turns. */
     private reconcileBackgroundTaskCompletions(steps?: AgyTranscriptStep[]): void {
         const sessionId = this.acpSessionId;
         if (!sessionId || this.backgroundCommands.length === 0) return;
@@ -2250,11 +2252,12 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             const afterStepIndex = Math.min(this.lastTranscriptStepIndex, ...this.backgroundCommands.map(
                 (entry) => entry.afterStepIndex ?? ((entry.stepIndex ?? this.lastTranscriptStepIndex + 1) - 1)
             ));
-            steps = readAgyTranscriptStepsAfter(this.brainDir, sessionId, afterStepIndex);
+            steps = readAgyBackgroundCommandSteps(this.brainDir, sessionId, afterStepIndex);
         }
-        const notices = steps.filter((step) => step.source === 'SYSTEM'
-            && step.type === 'SYSTEM_MESSAGE' && step.status === 'DONE');
-        const converted = convertAgyReactiveSteps(sessionId, notices, this.backgroundCommands);
+        const completions = steps.filter((step) => (step.status === 'DONE' || step.status === 'ERROR')
+            && ((step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE')
+                || (step.source === 'MODEL' && step.type !== 'PLANNER_RESPONSE')));
+        const converted = convertAgyReactiveSteps(sessionId, completions, this.backgroundCommands);
         for (const message of converted.messages) this.forwardAgentMessage(message);
         this.retireSettledBackgroundTasks();
     }
@@ -2367,6 +2370,16 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.backgroundActions = [];
     }
 
+    private publishBackgroundThinking(): void {
+        if (this.turn) return;
+        this.session.onThinkingChange(this.backgroundThinking);
+        if (!this.backgroundThinking && this.backgroundSettledStepIndex > this.backgroundReadyStepIndex
+            && this.session.queue.size() === 0 && !this.shouldExit) {
+            this.backgroundReadyStepIndex = this.backgroundSettledStepIndex;
+            this.session.sendSessionEvent({ type: 'ready' });
+        }
+    }
+
     private trackBackgroundThinking(entry: AgyBackgroundEntry): void {
         if (entry.step_index <= this.backgroundSettledStepIndex) return;
         if (entry.source && entry.source !== 'MODEL' && entry.type !== 'SYSTEM_MESSAGE') return;
@@ -2407,11 +2420,14 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         // A retained modern ACP handler owns idle text, tools and timing. Its
         // reactive path still inspects the transcript for task settlement.
         if (this.usesLiveWakeupRendering()) return;
-        const wasThinking = this.backgroundThinking;
+        const activityBefore = this.backgroundActivityStepIndex;
         const settledBefore = this.backgroundSettledStepIndex;
+        this.reconcileBackgroundTaskCompletions(entries.map((entry) => ({
+            ...entry, source: entry.type === 'SYSTEM_MESSAGE' ? 'SYSTEM' : (entry.source ?? 'MODEL')
+        })));
         for (const entry of entries) {
-            if (entry.type === 'SYSTEM_MESSAGE') {
-                this.reconcileBackgroundTaskCompletions([{ ...entry, source: 'SYSTEM' }]);
+            if (this.turn && entry.step_index <= this.lastTranscriptStepIndex) {
+                continue;
             }
             this.trackBackgroundThinking(entry);
             if (entry.type === 'PLANNER_RESPONSE') {
@@ -2428,12 +2444,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         }
         // Persist the answer before ready: notifications and clients may react
         // to ready immediately. A foreground turn owns its own ready event.
-        if (!this.turn && !this.reactiveWakeupAbort) {
-            this.session.onThinkingChange(this.backgroundThinking);
-            if (!this.backgroundThinking && (wasThinking || this.backgroundSettledStepIndex > settledBefore)
-                && this.session.queue.size() === 0 && !this.shouldExit) {
-                this.session.sendSessionEvent({ type: 'ready' });
-            }
+        // The native tail remains authoritative while cursor synchronization
+        // awaits session/resume, including a newer wakeup and its completion.
+        // An unrelated late tool result is not evidence that the wakeup being
+        // watched in the compact log has finished.
+        if (!this.reactiveWakeupAbort || this.backgroundActivityStepIndex > activityBefore
+            || this.backgroundSettledStepIndex > settledBefore) {
+            this.publishBackgroundThinking();
         }
     }
 
@@ -2442,6 +2459,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.backgroundTranscript = null;
         this.backgroundThinking = false;
         this.backgroundSettledStepIndex = -1;
+        this.backgroundReadyStepIndex = -1;
         this.backgroundActivityStepIndex = -1;
         this.backgroundPlanner = null;
         this.backgroundActions = [];

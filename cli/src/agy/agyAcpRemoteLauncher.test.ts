@@ -1830,6 +1830,134 @@ describe('AgyAcpRemoteLauncher native background completion', () => {
         expect(backend.prompts).toHaveLength(1);
     });
 
+    it.each([false, true])('retires background commands from native action results without completion notices (compact log: %s)', async (compact) => {
+        const { session, queue, client, backend, path, start } = await setup();
+        const snapshots = () => client.sendClaudeSessionMessage.mock.calls
+            .map(([message]) => message as { subtype?: string; tasks?: Array<{ task_id: string }> })
+            .filter((message) => message.subtype === 'background_tasks_changed');
+        backend.promptScripts.push(async (update) => {
+            let transcript = '';
+            for (const task of [1, 2]) {
+                const args = { CommandLine: `check-${task}` };
+                transcript += nativeLine(task * 2 - 2, 'PLANNER_RESPONSE', '', {
+                    source: 'MODEL', tool_calls: [{ name: 'run_command', args }]
+                }) + nativeLine(task * 2 - 1, 'GENERIC',
+                    `Tool is running as a background task with task id: ${backend.newSessionId}/task-${task}`,
+                    { source: 'MODEL', status: 'RUNNING' });
+                update({ type: 'tool_call', id: `bg-${task}`, name: `check-${task}`, input: args,
+                    status: 'in_progress', nativeName: 'run_command', nativeArgs: args });
+            }
+            transcript += nativeLine(4, 'PLANNER_RESPONSE', 'STARTED', { source: 'MODEL' });
+            await writeFile(path, transcript);
+            if (compact) await writeFile(join(dirname(path), 'transcript.jsonl'), transcript);
+            update({ type: 'text', text: 'STARTED' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(snapshots().at(-1)?.tasks?.map((task) => task.task_id)).toEqual(['bg-1', 'bg-2']));
+        // The native action itself changes state, retaining its original step
+        // index but no longer containing a task id. The compact log may lag.
+        await appendFile(path, nativeLine(3, 'GENERIC', 'Command exited with code 2.\n\nCommand output:\nFAILED_2', {
+            source: 'MODEL', status: 'ERROR'
+        }) + nativeLine(9, 'READ_FILE', 'unrelated result', { source: 'MODEL' }));
+        await vi.waitFor(() => expect(snapshots().at(-1)?.tasks?.map((task) => task.task_id)).toEqual(['bg-1']));
+        expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            callId: 'bg-2', is_error: true, output: { stdout: 'FAILED_2', exit_code: 2 }
+        }));
+        const success = nativeLine(1, 'GENERIC', 'Command exited with code 0.\n\nCommand output:\nDONE_1', { source: 'MODEL' });
+        await appendFile(path, success + nativeLine(10, 'PLANNER_RESPONSE', 'ALL DONE', { source: 'MODEL' }));
+        await vi.waitFor(() => expect(snapshots().at(-1)?.tasks).toEqual([]));
+        expect(session.thinking).toBe(false);
+        expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({
+            callId: 'bg-1', is_error: false, output: { stdout: 'DONE_1', exit_code: 0 }
+        }));
+        // A later poll/duplicate result must not reopen an already retired task.
+        await appendFile(path, success);
+        queue.push('next', REVIEW, 'b');
+        await vi.waitFor(() => expect(backend.prompts).toHaveLength(2));
+        expect(snapshots()).toHaveLength(3);
+        expect(client.sendAgentMessage.mock.calls.filter(([message]) => message.type === 'tool-call-result' && message.callId === 'bg-1')).toHaveLength(2);
+    });
+
+    it('publishes a completed wakeup before cursor synchronization finishes and follows newer native completion', async () => {
+        const { session, queue, client, backend, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        client.sendSessionEvent.mockClear();
+        let releaseResume!: () => void;
+        backend.resumeGate = new Promise<void>((resolve) => { releaseResume = resolve; });
+        try {
+            await writeFile(join(dirname(path), 'transcript.jsonl'),
+                nativeLine(0, 'SYSTEM_MESSAGE', 'finished', { source: 'SYSTEM' })
+                + nativeLine(1, 'PLANNER_RESPONSE', 'Old wakeup done', { source: 'MODEL' }));
+            await vi.waitFor(() => expect(backend.resumeCalls).toHaveLength(1));
+            expect(client.sendAgentMessage).toHaveBeenCalledWith(expect.objectContaining({ message: 'Old wakeup done' }));
+            expect(session.thinking).toBe(false);
+            expect(sessionEvents(client)).toEqual([{ type: 'ready' }]);
+
+            await appendFile(path, nativeLine(2, 'SYSTEM_MESSAGE', 'new worker finished')
+                + nativeLine(3, 'PLANNER_RESPONSE', '', { tool_calls: [{ name: 'read_file', args: { Path: 'new.txt' } }] }));
+            await vi.waitFor(() => expect(session.thinking).toBe(true));
+            await appendFile(path, nativeLine(4, 'PLANNER_RESPONSE', 'New wakeup done'));
+            await vi.waitFor(() => expect(session.thinking).toBe(false));
+            expect(sessionEvents(client)).toEqual([{ type: 'ready' }, { type: 'ready' }]);
+            releaseResume();
+            queue.close();
+        } finally {
+            releaseResume();
+        }
+    });
+
+    it('does not let an unrelated late native tool result clear an active compact-log wakeup', async () => {
+        const { session, queue, client, path, start } = await setup();
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        const compactPath = join(dirname(path), 'transcript.jsonl');
+        await writeFile(compactPath, nativeLine(10, 'SYSTEM_MESSAGE', 'worker finished', { source: 'SYSTEM' }));
+        await vi.waitFor(() => expect(session.thinking).toBe(true));
+        await appendFile(path, nativeLine(1, 'GENERIC', 'unrelated late result'));
+        await vi.waitFor(() => expect(client.sendClaudeSessionMessage).toHaveBeenCalledWith(expect.objectContaining({ content: 'unrelated late result' })));
+        expect(session.thinking).toBe(true);
+        await appendFile(compactPath, nativeLine(11, 'PLANNER_RESPONSE', 'Actual final answer', { source: 'MODEL' }));
+        await vi.waitFor(() => expect(session.thinking).toBe(false));
+    });
+
+    it('does not replay a post-terminal SYSTEM_MESSAGE reply that streamed inside the same open ACP prompt', async () => {
+        const { queue, client, backend, path, start } = await setup();
+        const compactPath = join(dirname(path), 'transcript.jsonl');
+        backend.promptScripts.push(async (update) => {
+            const transcript = nativeLine(0, 'USER_INPUT', 'start', { source: 'USER_EXPLICIT' })
+                + nativeLine(1, 'PLANNER_RESPONSE', 'Waiting on task.', { source: 'MODEL' })
+                + nativeLine(2, 'SYSTEM_MESSAGE', 'Background command is still running', { source: 'SYSTEM' })
+                + nativeLine(3, 'PLANNER_RESPONSE', '', {
+                    source: 'MODEL', tool_calls: [{ name: 'read_file', args: { Path: '"notes.md"' } }]
+                })
+                + nativeLine(4, 'GENERIC', 'notes content', { source: 'MODEL' })
+                + nativeLine(5, 'PLANNER_RESPONSE', 'Final streamed answer.', { source: 'MODEL' });
+            await writeFile(compactPath, transcript);
+            await writeFile(path, transcript);
+            update({ type: 'text', text: 'Waiting on task.' });
+            update({ type: 'tool_call', id: 'read-1', name: 'Read', input: { Path: 'notes.md' },
+                status: 'completed', nativeName: 'read_file', nativeArgs: { Path: 'notes.md' } });
+            update({ type: 'text', text: ' Final streamed answer.' });
+            update({ type: 'turn_complete', stopReason: 'end_turn' });
+        });
+        queue.push('start', REVIEW, 'a');
+        start();
+        await vi.waitFor(() => expect(sessionEvents(client)).toContainEqual({ type: 'ready' }));
+        // Let any idle wakeup poll or background transcript flush settle.
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        const finalReplies = client.sendAgentMessage.mock.calls
+            .map(([message]) => message as { type?: string; message?: string })
+            .filter((message) => message.type === 'message' && message.message?.trim() === 'Final streamed answer.');
+        expect(finalReplies).toHaveLength(1);
+        expect(client.sendClaudeSessionMessage).not.toHaveBeenCalledWith(expect.objectContaining({ name: 'SYSTEM_MESSAGE' }));
+        expect(client.sendAgentMessage.mock.calls.filter(([message]) => (message as { type?: string }).type === 'round-summary')).toHaveLength(0);
+    });
+
     it.each(['DONE', 'ERROR'])('ends native background thinking after a %s swarm_wait batch without a final answer', async (status) => {
         const { session, queue, client, backend, path, start } = await setup();
         queue.push('start', REVIEW, 'a');

@@ -91,6 +91,32 @@ describe('AgyBackgroundTranscript', () => {
         expect(received).toHaveLength(2);
     });
 
+    it('deduplicates a native wakeup reply when the same prompt already emitted it over ACP', async () => {
+        const { path, watcher, received } = await setup();
+        await watcher.beginTurn();
+        watcher.observe({ type: 'text', text: 'The task is complete.' });
+        watcher.checkpoint();
+        // AGY persisted the autonomous notification and final answer during
+        // the prompt; its ACP reply already carried the same final text.
+        await writeFile(path, lines(
+            entry(0, 'Task finished', { type: 'SYSTEM_MESSAGE' }),
+            entry(1, 'The task is complete.')
+        ));
+        await watcher.endTurn();
+        expect(received.map((row) => row.content)).toEqual(['Task finished']);
+
+        // The exact same answer from a later, genuinely autonomous wakeup is
+        // still surfaced because it did not overlap the foreground prompt.
+        await appendFile(path, lines(
+            entry(2, 'Another task finished', { type: 'SYSTEM_MESSAGE' }),
+            entry(3, 'The task is complete.')
+        ));
+        await watcher.flush();
+        expect(received.map((row) => row.content)).toEqual([
+            'Task finished', 'Another task finished', 'The task is complete.'
+        ]);
+    });
+
     it('keeps partial UTF-8 bytes until a complete JSONL record arrives, ignoring malformed rows and user echoes', async () => {
         const { path, watcher, received } = await setup();
         const bytes = Buffer.from(lines(entry(0, '完成')));
