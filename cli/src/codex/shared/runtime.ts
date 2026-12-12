@@ -12,7 +12,7 @@ import { logger } from '@/ui/logger';
 import { CodexAppServerClient, isIndeterminateError } from '../codexAppServerClient';
 import { saveRuntime, runtimeDirectory, runtimeAuthHash, findColdBinding, withThreadOwnership, type CodexRuntimeRecord } from './registry';
 import { startCodexGateway, record, string, type Envelope } from './gateway';
-import { resolveSharedCodex, sharedLaunchConfig, initializeSharedClient, checkSharedCapabilities, takeReservedSessionId, type SharedLaunchOptions } from './launch';
+import { resolveSharedCodex, resumeSharedThread, sharedLaunchConfig, initializeSharedClient, checkSharedCapabilities, takeReservedSessionId, type SharedLaunchOptions } from './launch';
 import { SharedCodexRoot } from './root';
 import { codexAccountManager, findTranscriptPath } from '../codexAccountManager';
 import type { ResponseItem } from '../appServerTypes';
@@ -189,7 +189,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 try {
                     await initializeSharedClient(control);
                     // Roots remain loaded by their independent side-clients.
-                    for (const threadId of roots.keys()) await control.request('thread/resume', { threadId, excludeTurns: true });
+                    for (const threadId of roots.keys()) await resumeSharedThread(control, { threadId, excludeTurns: true });
                     return;
                 } catch (error) {
                     logger.debug('[Codex shared] control reconnect', error);
@@ -512,7 +512,20 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 const root = await prepare(launch.cwd, existing);
                 await reserveRecord(root, threadId); return root;
             });
-            const params = root.config({ ...launch.threadParams, threadId, excludeTurns: true });
+            const threadModelProvider = !switchingCodexAccount && !launch.threadParams.modelProvider
+                ? string(thread.modelProvider)
+                : undefined;
+            const params = root.config({
+                ...launch.threadParams,
+                ...(threadModelProvider ? { modelProvider: threadModelProvider } : {}),
+                threadId,
+                excludeTurns: true
+            });
+            const recoveryStartParams = (): Record<string, unknown> => {
+                const { threadId: _ignoredThreadId, ...startParams } = params;
+                if (!launch.threadParams.modelProvider) delete startParams.modelProvider;
+                return { ...startParams, threadSource: 'hapi-recovery' };
+            };
             let response: Record<string, unknown>;
             let startedRecoveryThread = false;
             const startRecoveryTurn = async (startResponse: Record<string, unknown>): Promise<Record<string, unknown>> => {
@@ -534,15 +547,11 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                 const rolloutPath = await findTranscriptPath(join(home, 'sessions'), threadId);
                 const rolloutSize = rolloutPath ? (await stat(rolloutPath).catch(() => null))?.size ?? 0 : 0;
                 if (rolloutSize > MAX_NATIVE_RESUME_ROLLOUT_BYTES) {
-                    const { threadId: _ignoredThreadId, ...startParams } = params;
                     logger.warn(`[Codex shared] Native rollout for ${threadId} is ${rolloutSize} bytes; starting a fresh continuation thread`);
-                    response = await startRecoveryTurn(record(await root.client.request('thread/start', {
-                        ...startParams,
-                        threadSource: 'hapi-recovery'
-                    })));
+                    response = await startRecoveryTurn(record(await root.client.request('thread/start', recoveryStartParams())));
                     startedRecoveryThread = true;
                 } else {
-                    response = record(await root.client.request('thread/resume', params));
+                    response = record(await resumeSharedThread(root.client, { ...params, threadId }, !switchingCodexAccount));
                 }
             } catch (error) {
                 if (isInvalidReasoningIdError(error)) {
@@ -567,24 +576,16 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                         // unreopenable.  HAPI's persisted transcript remains
                         // intact; only the provider-native continuation
                         // boundary changes.
-                        const { threadId: _ignoredThreadId, ...startParams } = params;
                         logger.warn(`[Codex shared] Native history incompatible for ${threadId}; starting a fresh thread`);
-                        response = record(await root.client.request('thread/start', {
-                            ...startParams,
-                            threadSource: 'hapi-recovery'
-                        }));
+                        response = record(await root.client.request('thread/start', recoveryStartParams()));
                     }
                 } else if (isResumeTimeoutError(error)) {
                     // A provider may stall even below the size threshold when
                     // reconstructing a heavily compacted rollout. Do not make
                     // reopen permanently fail; retain HAPI's transcript and
                     // continue from a clean native boundary.
-                    const { threadId: _ignoredThreadId, ...startParams } = params;
                     logger.warn(`[Codex shared] Native resume timed out for ${threadId}; starting a fresh continuation thread`);
-                    response = await startRecoveryTurn(record(await root.client.request('thread/start', {
-                        ...startParams,
-                        threadSource: 'hapi-recovery'
-                    })));
+                    response = await startRecoveryTurn(record(await root.client.request('thread/start', recoveryStartParams())));
                     startedRecoveryThread = true;
                 } else {
                 // Reopening a HAPI binding also restores its native archive.
@@ -593,7 +594,7 @@ export async function runSharedRuntime(options: SharedLaunchOptions, onReady?: (
                     if (!options.existingSessionId || !(error instanceof Error)
                         || !error.message.startsWith(`session ${threadId} is archived.`)) throw error;
                     await root.client.request('thread/unarchive', { threadId });
-                    response = record(await root.client.request('thread/resume', params));
+                    response = record(await resumeSharedThread(root.client, { ...params, threadId }, !switchingCodexAccount));
                 }
             }
             await bind(root, response, false, options, startedRecoveryThread, startedRecoveryThread);
