@@ -1,6 +1,6 @@
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
-import { checkSharedCapabilities, sharedLaunchConfig, takeReservedSessionId } from './launch';
+import { describe, expect, it, vi } from 'vitest';
+import { checkSharedCapabilities, extractThreadProviderMismatch, resumeSharedThread, sharedLaunchConfig, takeReservedSessionId } from './launch';
 import { parseCodexCliOverrides } from '../utils/codexCliOverrides';
 import { resolveCodexPermissionModeConfig } from '../utils/permissionModeConfig';
 
@@ -72,4 +72,35 @@ describe('takeReservedSessionId', () => {
 it('rejects an engine without atomic queue replacement before accepting batched messages', async () => {
     const client = { supportsMethod: async (method: string) => method !== 'thread/queue/update' };
     await expect(checkSharedCapabilities(client)).rejects.toThrow('Codex lacks thread/queue/update');
+});
+
+describe('resumeSharedThread', () => {
+    it('extracts the recorded provider from a Codex resume provider mismatch error', () => {
+        expect(extractThreadProviderMismatch(
+            new Error("failed to load configuration: Cannot change this thread's model provider from `code-cli` to `hapi_endpoint` on resume.")
+        )).toBe('code-cli');
+        expect(extractThreadProviderMismatch(new Error('unrelated error'))).toBeUndefined();
+    });
+
+    it('retries thread/resume preserving the recorded modelProvider when Codex rejects a top-level provider change', async () => {
+        const request = vi.fn()
+            .mockRejectedValueOnce(new Error("failed to load configuration: Cannot change this thread's model provider from `code-cli` to `hapi_endpoint` on resume."))
+            .mockResolvedValueOnce({ thread: { id: 'thread-1' }, modelProvider: 'code-cli' });
+        const result = await resumeSharedThread({ request } as never, { threadId: 'thread-1', excludeTurns: true });
+        expect(result).toEqual({ thread: { id: 'thread-1' }, modelProvider: 'code-cli' });
+        expect(request).toHaveBeenNthCalledWith(1, 'thread/resume', { threadId: 'thread-1', excludeTurns: true });
+        expect(request).toHaveBeenNthCalledWith(2, 'thread/resume', {
+            threadId: 'thread-1',
+            excludeTurns: true,
+            modelProvider: 'code-cli'
+        });
+    });
+
+    it('does not override an explicit modelProvider or fallback when disabled', async () => {
+        const error = new Error("Cannot change this thread's model provider from `code-cli` to `hapi_endpoint` on resume.");
+        const request = vi.fn().mockRejectedValue(error);
+        await expect(resumeSharedThread({ request } as never, { threadId: 'thread-1', modelProvider: 'hapi_endpoint' })).rejects.toThrow(error);
+        await expect(resumeSharedThread({ request } as never, { threadId: 'thread-1' }, false)).rejects.toThrow(error);
+        expect(request).toHaveBeenCalledTimes(2);
+    });
 });

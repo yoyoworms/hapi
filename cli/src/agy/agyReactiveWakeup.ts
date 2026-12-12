@@ -287,6 +287,28 @@ export function readAgyTranscriptStepsAfter(
     return compactSteps.map((step) => fullByIndex.get(step.step_index) ?? step);
 }
 
+/** Command results can update an older action in either native log. */
+export function readAgyBackgroundCommandSteps(
+    brainDir: string,
+    sessionId: string,
+    afterStepIndex: number
+): AgyTranscriptStep[] {
+    const paths = agyTranscriptPaths(brainDir, sessionId);
+    if (!paths) return [];
+    const byIndex = new Map<number, AgyTranscriptStep>();
+    for (const path of [paths.compactPath, paths.fullPath]) {
+        for (const step of readCompleteJsonlSteps(path)) {
+            if (step.step_index <= afterStepIndex) continue;
+            const previous = byIndex.get(step.step_index);
+            // A lagging RUNNING row must not replace an observed terminal result.
+            if (previous && (previous.status === 'DONE' || previous.status === 'ERROR')
+                && step.status !== 'DONE' && step.status !== 'ERROR') continue;
+            byIndex.set(step.step_index, step);
+        }
+    }
+    return [...byIndex.values()].sort((a, b) => a.step_index - b.step_index);
+}
+
 function isOutsideWorkspace(filePath: unknown, workspacePath: string): boolean {
     if (typeof filePath !== 'string' || !filePath || !workspacePath) return false;
     const normalizedRoot = workspacePath.endsWith('/') ? workspacePath : `${workspacePath}/`;
@@ -510,7 +532,11 @@ export function isAgyTerminalToolBatch(planner: AgyTranscriptStep, actions: AgyT
  * earlier command completing during a steer does not shift later ordinals.
  */
 export function extractAgyBackgroundTaskIds(steps: AgyTranscriptStep[]): Array<string | undefined> {
-    const ids: Array<string | undefined> = [];
+    return extractAgyCommandActions(steps).map((step) => extractAgyBackgroundTaskId(step?.content));
+}
+
+function extractAgyCommandActions(steps: AgyTranscriptStep[]): Array<AgyTranscriptStep | undefined> {
+    const actions: Array<AgyTranscriptStep | undefined> = [];
     for (let i = 0; i < steps.length; i += 1) {
         const step = steps[i]!;
         if (step.source !== 'MODEL' || step.type !== 'PLANNER_RESPONSE') continue;
@@ -532,11 +558,11 @@ export function extractAgyBackgroundTaskIds(steps: AgyTranscriptStep[]): Array<s
 
         for (let callIdx = 0; callIdx < toolCalls.length; callIdx += 1) {
             if (toolCalls[callIdx]!.name === 'run_command') {
-                ids.push(extractAgyBackgroundTaskId(actionSteps[callIdx]?.content));
+                actions.push(actionSteps[callIdx]);
             }
         }
     }
-    return ids;
+    return actions;
 }
 
 /**
@@ -549,13 +575,13 @@ export function resolveAgyBackgroundTaskIds(
     openBackgroundCommands: AgyOpenBackgroundCommand[],
     upperStepIndex?: number
 ): void {
-    const unresolved = openBackgroundCommands.filter((entry) => !entry.taskId);
+    const unresolved = openBackgroundCommands.filter((entry) => !entry.taskId || entry.stepIndex === undefined);
     if (unresolved.length === 0) return;
 
-    const taskIdsByWindow = new Map<string, Array<string | undefined>>();
+    const actionsByWindow = new Map<string, Array<AgyTranscriptStep | undefined>>();
     for (const entry of unresolved) {
         if (entry.stepIndex !== undefined) {
-            const steps = readAgyTranscriptStepsAfter(brainDir, sessionId, entry.stepIndex - 1);
+            const steps = readAgyBackgroundCommandSteps(brainDir, sessionId, entry.stepIndex - 1);
             const exactStep = steps.find((step) => step.step_index === entry.stepIndex);
             const taskId = extractAgyBackgroundTaskId(exactStep?.content);
             if (taskId) entry.taskId = taskId;
@@ -568,18 +594,19 @@ export function resolveAgyBackgroundTaskIds(
             ? Math.min(entry.maxStepIndex, upperStepIndex)
             : (entry.maxStepIndex ?? upperStepIndex);
         const key = `${entry.afterStepIndex}:${maxStep ?? 'inf'}`;
-        let taskIds = taskIdsByWindow.get(key);
-        if (!taskIds) {
-            let steps = readAgyTranscriptStepsAfter(brainDir, sessionId, entry.afterStepIndex);
+        let actions = actionsByWindow.get(key);
+        if (!actions) {
+            let steps = readAgyBackgroundCommandSteps(brainDir, sessionId, entry.afterStepIndex);
             if (maxStep !== undefined) {
                 steps = steps.filter((step) => step.step_index <= maxStep);
             }
-            taskIds = extractAgyBackgroundTaskIds(steps);
-            taskIdsByWindow.set(key, taskIds);
+            actions = extractAgyCommandActions(steps);
+            actionsByWindow.set(key, actions);
         }
-        const resolved = taskIds[entry.ordinalInTurn];
-        if (resolved) {
-            entry.taskId = resolved;
+        const action = actions[entry.ordinalInTurn];
+        if (action) {
+            entry.stepIndex = action.step_index;
+            entry.taskId ??= extractAgyBackgroundTaskId(action.content);
         }
     }
 }
@@ -650,10 +677,9 @@ export function advanceAgyTurnTranscriptCursor(
     for (let i = startIdx; i < stepsAfterStart.length; i += 1) {
         const step = stepsAfterStart[i]!;
         if (step.source === 'SYSTEM' && step.type === 'SYSTEM_MESSAGE') {
-            if (sawTerminalPlanner) break;
-
             let terminalIdx = -1;
             let unstreamed = false;
+            let sawStreamedText = false;
             const probeTexts = new Map(remainingTexts);
             for (let j = i + 1; j < stepsAfterStart.length; j += 1) {
                 const ahead = stepsAfterStart[j]!;
@@ -670,6 +696,7 @@ export function advanceAgyTurnTranscriptCursor(
                             break;
                         }
                         probeTexts.set(text, available - 1);
+                        sawStreamedText = true;
                     }
                     const endIdx = terminalTurnEndIndex(j);
                     if (endIdx !== null) {
@@ -679,7 +706,7 @@ export function advanceAgyTurnTranscriptCursor(
                 }
             }
 
-            if (unstreamed || terminalIdx < 0) {
+            if (unstreamed || terminalIdx < 0 || (sawTerminalPlanner && !sawStreamedText)) {
                 break;
             }
             if (step.step_index > cursor) cursor = step.step_index;
@@ -713,7 +740,7 @@ export function advanceAgyTurnTranscriptCursor(
     return cursor;
 }
 
-function parseCompletedBackgroundTask(
+export function parseCompletedBackgroundTask(
     systemMessageContent: string | undefined,
     sessionId: string
 ): { taskId: string; body: string; exitCode?: number } | null {
@@ -1028,6 +1055,21 @@ function buildGenericToolOutput(
     };
 }
 
+/** Settle only the command bound to this exact native action, never by FIFO. */
+function takeBackgroundActionResult(
+    step: AgyTranscriptStep,
+    openBackgroundCommands: AgyOpenBackgroundCommand[]
+): Extract<AgentMessage, { type: 'tool_result' }> | null {
+    if (step.source !== 'MODEL' || step.type === 'PLANNER_RESPONSE'
+        || (step.status !== 'DONE' && step.status !== 'ERROR')
+        || extractAgyBackgroundTaskId(step.content)) return null;
+    const index = openBackgroundCommands.findIndex((entry) => entry.stepIndex === step.step_index);
+    if (index < 0) return null;
+    const matched = openBackgroundCommands.splice(index, 1)[0]!;
+    const result = buildGenericToolOutput('run_command', step);
+    return { type: 'tool_result', id: matched.callId, status: result.status, output: result.output };
+}
+
 /**
  * Converts a completed reactive wakeup transcript slice into canonical
  * `AgentMessage` events and aggregated token usage.
@@ -1083,6 +1125,8 @@ export function convertAgyReactiveSteps(
         }
 
         if (step.source !== 'MODEL' || step.type !== 'PLANNER_RESPONSE') {
+            const completion = takeBackgroundActionResult(step, openBackgroundCommands);
+            if (completion) messages.push(completion);
             continue;
         }
 
@@ -1146,6 +1190,11 @@ export function convertAgyReactiveSteps(
             const backgroundTaskId = resultInfo.backgrounded && action
                 ? extractAgyBackgroundTaskId(action.content)
                 : undefined;
+            if (action && openBackgroundCommands.some((entry) => entry.stepIndex === action.step_index)) {
+                const completion = takeBackgroundActionResult(action, openBackgroundCommands);
+                if (completion) messages.push(completion);
+                continue;
+            }
             if (backgroundTaskId && openBackgroundCommands.some((entry) => entry.taskId === backgroundTaskId)) {
                 continue;
             }

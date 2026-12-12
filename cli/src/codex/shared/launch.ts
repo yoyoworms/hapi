@@ -155,6 +155,39 @@ export function sharedLaunchConfig(options: SharedLaunchOptions, cwd: string): {
     };
 }
 
+const THREAD_PROVIDER_MISMATCH_PATTERN = /Cannot change this thread's model provider from [`'"]([^`'"]+)[`'"] to [`'"]([^`'"]+)[`'"] on resume/i;
+
+/**
+ * Extracts the thread's original provider when Codex rejects a resume because
+ * the account's top-level `model_provider` differs from the thread's saved one.
+ */
+export function extractThreadProviderMismatch(error: unknown): string | undefined {
+    if (!(error instanceof Error)) return undefined;
+    return error.message.match(THREAD_PROVIDER_MISMATCH_PATTERN)?.[1]?.trim() || undefined;
+}
+
+/**
+ * Resumes a shared Codex thread and, when Codex refuses a top-level provider
+ * change on resume, retries once preserving the thread's recorded provider.
+ */
+export async function resumeSharedThread(
+    client: CodexAppServerClient,
+    params: Record<string, unknown> & { threadId: string },
+    allowProviderFallback = true
+): Promise<unknown> {
+    try {
+        return await client.request('thread/resume', params);
+    } catch (error) {
+        if (allowProviderFallback && !params.modelProvider) {
+            const threadProvider = extractThreadProviderMismatch(error);
+            if (threadProvider) {
+                return await client.request('thread/resume', { ...params, modelProvider: threadProvider });
+            }
+        }
+        throw error;
+    }
+}
+
 export async function initializeSharedClient(client: CodexAppServerClient): Promise<void> {
     await client.connect();
     await client.initialize({ clientInfo: { name: 'hapi', title: 'HAPI', version: '1' }, capabilities: { experimentalApi: true } });
