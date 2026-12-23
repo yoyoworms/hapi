@@ -9,6 +9,7 @@ import { RPC_METHODS } from '@hapi/protocol/rpcMethods';
 import { MessageQueue2 } from '@/utils/MessageQueue2';
 import { hashObject } from '@/utils/deterministicJson';
 import type { ApiSessionClient } from '@/api/apiSession';
+import type { HapiMcpBridgeOptions } from '@/codex/utils/buildHapiMcpBridge';
 import type { AgentMessage, FormElicitationRequest, FormElicitationResponse, PermissionRequest, PromptContent } from '@/agent/types';
 import { formatAcpImageEchoToken, AcpSdkBackend } from '@/agent/backends/acp';
 import { ACP_INDETERMINATE_SYMBOL } from '@/agent/backends/acp/AcpStdioTransport';
@@ -3752,7 +3753,8 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         expect(mcpBridgeHarness.calls[0]?.options).toMatchObject({
             workingDirectory: '/tmp/agy-project',
             skillLookup: { workingDirectory: '/tmp/agy-project', flavor: 'agy' },
-            enabledTools: ['change_title', 'session_job', 'skill_lookup']
+            enabledTools: ['change_title', 'session_job', 'skill_lookup', 'display_image', 'display_video', 'display_media'],
+            authorizeDisplayMedia: expect.any(Function)
         });
 
         const expectedMcpServers = [{
@@ -3765,6 +3767,7 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         const firstMeta = backend1.newSessionConfigs[0]?.meta as { antigravity?: { systemPrompt?: { append?: string } } };
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('change_title');
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('skill_lookup');
+        expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('display_image, display_video, display_media');
         expect(firstMeta?.antigravity?.systemPrompt?.append).toContain('Session jobs (`hapi job run`)');
         expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"spawn_peer"');
         expect(firstMeta?.antigravity?.systemPrompt?.append).not.toContain('"ping_peer"');
@@ -3800,6 +3803,46 @@ describe('AgyAcpRemoteLauncher HAPI MCP bridge, systemPrompt.append, safe auto-a
         queue.close();
         await run;
         expect(mcpBridgeHarness.stop).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(['request-review', 'always-proceed'] as const)('requires a separate file decision even without a native MCP request in %s', async (permissionMode) => {
+        const { session, queue, client } = makeSession();
+        const backend = new FakeAgyBackend();
+        let finish!: () => void;
+        backend.promptScripts.push(() => new Promise<void>((resolve) => { finish = resolve; }));
+        queue.push('send files', { permissionMode }, 'msg-1');
+        const { run } = launch(session, [backend]);
+        await vi.waitFor(() => expect(finish).toBeTypeOf('function'));
+        const authorize = (mcpBridgeHarness.calls[0]!.options as HapiMcpBridgeOptions).authorizeDisplayMedia!;
+        const request = (name: 'display_image' | 'display_video' | 'display_media', path: string, signal = new AbortController().signal) =>
+            authorize(name, { path }, signal);
+        const reply = client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!;
+        try {
+            await expect(request('display_media', 'relative.txt')).resolves.toBe(false);
+            const first = request('display_video', '/out/clip.mp4');
+            const [id] = Object.keys(agentState(client).requests!);
+            expect(agentState(client).requests![id!]).toMatchObject({
+                tool: 'mcp__hapi__display_video', arguments: { path: '/out/clip.mp4' }
+            });
+            await reply({ id, approved: true, decision: 'approved_for_session' });
+            await expect(first).resolves.toBe(true);
+            const second = request('display_video', '/out/clip.mp4');
+            const [next] = Object.keys(agentState(client).requests!);
+            expect(next).not.toBe(id);
+            const controller = new AbortController();
+            const canceled = request('display_image', '/out/img.png', controller.signal);
+            controller.abort();
+            await expect(canceled).resolves.toBe(false);
+            expect(Object.keys(agentState(client).requests!)).toEqual([next]);
+            await reply({ id: next, approved: false });
+            await expect(second).resolves.toBe(false);
+            expect(backend.permissionResponses).toHaveLength(0);
+        } finally {
+            finish();
+            queue.close();
+            await run;
+        }
+        await expect(request('display_media', '/out/file.zip')).resolves.toBe(false);
     });
 
     it('omits _meta when supportsAntigravitySystemPromptAppend is false and stops happyServer if startBackend fails', async () => {

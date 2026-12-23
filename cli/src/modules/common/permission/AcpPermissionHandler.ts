@@ -159,13 +159,25 @@ export class AcpPermissionHandler extends BasePermissionHandler<PermissionRespon
      * A question the agent asks the user, shown as `toolName` with `input`.
      * Never answered automatically, whatever the permission mode.
      */
-    askUser(id: string, toolName: string, input: unknown, toolCallId?: string): Promise<UserAnswer> {
-        return new Promise((resolve) => {
+    askUser(id: string, toolName: string, input: unknown, toolCallId?: string, signal?: AbortSignal): Promise<UserAnswer> {
+        if (signal?.aborted) return Promise.resolve({ decision: 'abort' })
+        // MCP can cancel one request while other questions are still pending.
+        const cancel = () => {
+            const answer = this.userQuestions.get(id)
+            if (!answer) return
+            this.userQuestions.delete(id)
+            this.pendingRequests.delete(id)
+            this.endUserWait(id)
+            this.finalizeRequest(id, { status: 'canceled', decision: 'abort' })
+            answer({ decision: 'abort' })
+        }
+        return new Promise<UserAnswer>((resolve) => {
             this.userQuestions.set(id, resolve)
             this.usedIds.add(id)
             this.startUserWait(id)
+            signal?.addEventListener('abort', cancel, { once: true })
             this.addPendingRequest(id, toolName, input, { resolve: () => {}, reject: () => {} }, toolCallId)
-        })
+        }).finally(() => signal?.removeEventListener('abort', cancel))
     }
 
     protected async handlePermissionResponse(

@@ -6,7 +6,7 @@ import { withSessionJobInstruction } from '@/modules/common/sessionJobInstructio
 import { withSessionSummaryInstruction } from '@/modules/common/sessionSummaryInstruction';
 
 /**
- * Self-session HAPI MCP tools safe to expose on Antigravity runtimes that can
+ * Self-session HAPI MCP tools safe to auto-approve on Antigravity runtimes that can
  * invoke ACP-supplied MCP tools in default mode without requesting permission.
  * Excludes cross-session peer tools (`list_peers`, `ping_peer`, `inspect_peer`,
  * `spawn_peer`), metadata/external-ref mutations (`link_pr`), and arbitrary
@@ -17,6 +17,12 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
     'session_job',
     'skill_lookup'
 ] as const;
+
+/** Media tools are exposed only with a HAPI-side, per-file approval before reading. */
+export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+    ...AGY_SAFE_HAPI_MCP_TOOLS,
+    'display_image', 'display_video', 'display_media'
+];
 
 const SESSION_CITATION_UNEXPOSED_STEER =
     'When the user cites another HAPI session as [title](/sessions/<id>), ' +
@@ -58,6 +64,12 @@ export function getAgySystemPromptAppend(
 
     if (toolSet.has('skill_lookup')) {
         lines.push(SKILL_LOOKUP_INSTRUCTION);
+    }
+
+    const media = ['display_image', 'display_video', 'display_media'] as const;
+    const available = media.filter((name) => toolSet.has(name));
+    if (available.length) {
+        lines.push(`For requested file delivery, use the hapi MCP tools ${available.join(', ')} with an absolute path (up to 25 MiB per file). HAPI requests approval before reading each file. These send chat attachments, not public URLs.`);
     }
 
     const base = lines.join('\n');

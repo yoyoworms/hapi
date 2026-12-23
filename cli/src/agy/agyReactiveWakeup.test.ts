@@ -1016,6 +1016,40 @@ describe('AgyAcpRemoteLauncher reactive wakeup integration', () => {
         }
     });
 
+    it('does not reattach a prompt while a background MCP file approval is already open', async () => {
+        const backend = new WakeupTestBackend();
+        backend.sessionIdToCreate = '11111111-2222-3333-4444-555555555555';
+        const { session, queue, client } = makeHarness();
+        const { compactPath } = writeTranscript(tempBrainDir, backend.sessionIdToCreate, []);
+        const launcher = new AgyAcpRemoteLauncher(session, {
+            createBackend: () => backend as unknown as AcpSdkBackend,
+            brainDir: tempBrainDir, backgroundTranscript: { brainDir: tempBrainDir },
+            reactivePollMs: 15, reactiveToolParkMs: 40
+        });
+        const run = launcher.launch();
+        try {
+            await vi.waitFor(() => expect(client.emitSessionReady).toHaveBeenCalledOnce());
+            const authorize = vi.mocked(buildHapiMcpBridge).mock.calls.at(-1)![1]!.authorizeDisplayMedia!;
+            appendFileSync(compactPath, [
+                { step_index: 0, source: 'SYSTEM', type: 'SYSTEM_MESSAGE', status: 'DONE', content: 'Finished.' },
+                { step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'DONE',
+                    tool_calls: [{ name: 'call_mcp_tool', args: {} }] }
+            ].map((step) => JSON.stringify(step) + '\n').join(''));
+            const decision = authorize('display_media', { path: join(tempBrainDir, 'file.zip') }, new AbortController().signal);
+            const update = client.updateAgentState.mock.calls.at(-1)![0];
+            const [id] = Object.keys(update({}).requests);
+            expect(id).toMatch(/^agy-media-/);
+            await vi.waitFor(() => expect(client.keepAlive).toHaveBeenCalledWith(true, 'remote', expect.anything()));
+            await new Promise(resolve => setTimeout(resolve, 120));
+            expect(backend.prompts).toHaveLength(0);
+            await client.rpcHandlerManager.handlers.get(RPC_METHODS.Permission)!({ id, approved: true });
+            await expect(decision).resolves.toBe(true);
+        } finally {
+            queue.close();
+            await run;
+        }
+    });
+
     it('delivers background MCP media in transcript order once and preserves MCP tools across wakeups', async () => {
         const backend = new WakeupTestBackend();
         const { session, queue, client } = makeHarness();

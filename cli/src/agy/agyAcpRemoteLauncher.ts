@@ -1,5 +1,6 @@
 import React from 'react';
 import { randomUUID } from 'node:crypto';
+import { isAbsolute } from 'node:path';
 import type { RawJSONLines } from '@/claude/types';
 import { statSync, watch, type BigIntStats, type FSWatcher } from 'node:fs';
 import { RPC_METHODS, splitAgyModelSelection } from '@hapi/protocol';
@@ -61,7 +62,7 @@ import { AGY_SIGN_IN_REQUIRED_MESSAGE } from './agySignIn';
 import { probeAgySignIn } from '@/modules/common/agyModels';
 import { createAgyAcpBackend } from './utils/agyAcpBackend';
 import { buildAgyPromptContent } from './utils/agyPromptContent';
-import { AGY_SAFE_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './utils/systemPrompt';
+import { AGY_HAPI_MCP_TOOLS, AGY_SAFE_HAPI_MCP_TOOLS, getAgySystemPromptAppend } from './utils/systemPrompt';
 import { applyAgySessionTitleFallback } from './agySessionTitle';
 import { readAgyConversationTitle } from './agyNativeTitle';
 import {
@@ -392,6 +393,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
     } | null = null;
     private reactiveWakeupAbort: AbortController | null = null;
     private readonly reactiveMedia: HapiDisplayedMedia[] = [];
+    private pendingMediaApprovals = 0;
     private lastTurnMode: AgyMode | null = null;
     private lastSessionModeSnapshot: {
         permissionMode: PermissionMode | undefined;
@@ -501,6 +503,25 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         this.titleSync = titleSync;
         const { server: happyServer, mcpServers } = await this.buildMcpBridge(session.client, {
             onChangeTitle: () => titleSync.markManualTitle(),
+            // Some agy versions call ACP-supplied tools without requestPermission.
+            // Require an independent one-shot decision on the actual path before I/O.
+            authorizeDisplayMedia: async (toolName, args, signal) => {
+                const handler = this.permissionHandler;
+                if (!handler || this.shouldExit || this.turn?.aborted || !isAbsolute(args.path)
+                    || (!this.turn && !this.reactiveWakeupAbort && !this.backgroundTranscript?.canReceiveBackground)) {
+                    return false;
+                }
+                this.pendingMediaApprovals++;
+                try {
+                    const answer = await handler.askUser(
+                        `agy-media-${randomUUID()}`, `mcp__hapi__${toolName}`, args, undefined, signal
+                    );
+                    return handler === this.permissionHandler && !this.shouldExit && !this.turn?.aborted
+                        && (answer.decision === 'approved' || answer.decision === 'approved_for_session');
+                } finally {
+                    this.pendingMediaApprovals--;
+                }
+            },
             deferDisplayMedia: (media) => {
                 if (this.turn || this.shouldExit) return false;
                 if (!this.reactiveWakeupAbort && !this.hasPendingReactiveWakeup()) return false;
@@ -509,7 +530,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
             },
             workingDirectory: session.path,
             skillLookup: { workingDirectory: session.path, flavor: 'agy' },
-            enabledTools: AGY_SAFE_HAPI_MCP_TOOLS
+            enabledTools: AGY_HAPI_MCP_TOOLS
         });
         this.happyServer = happyServer;
         this.acpMcpServers = toAcpMcpServers(mcpServers);
@@ -822,7 +843,7 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
         return {
             antigravity: {
                 systemPrompt: {
-                    append: getAgySystemPromptAppend(AGY_SAFE_HAPI_MCP_TOOLS)
+                    append: getAgySystemPromptAppend(AGY_HAPI_MCP_TOOLS)
                 }
             }
         };
@@ -921,6 +942,13 @@ export class AgyAcpRemoteLauncher extends RemoteLauncherBase {
                     return;
                 }
 
+                // A call_mcp_tool waiting on our own dialog is not a stalled ACP
+                // request. Reattaching a prompt here would cancel that dialog.
+                if (this.pendingMediaApprovals > 0) {
+                    lastProgressAtMs = Date.now();
+                    await this.waitWakeupTick(acpSessionId, pollIntervalMs, abortController.signal);
+                    continue;
+                }
                 const nowMs = Date.now();
                 const steps = readAgyTranscriptStepsAfter(this.brainDir, acpSessionId, this.lastTranscriptStepIndex);
                 const inspection = inspectAgyReactiveSteps(

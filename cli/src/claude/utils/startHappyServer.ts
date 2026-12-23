@@ -118,6 +118,10 @@ export type HapiDisplayedMedia = {
     message: Extract<AgentMessage, { type: 'generated_image' }>;
 };
 
+export type AuthorizeDisplayMedia = (
+    toolName: HapiDisplayedMedia['toolName'], args: { path: string; title?: string }, signal: AbortSignal
+) => Promise<boolean>;
+
 type StartHappyServerOptions = {
     /**
      * When true (default), change_title writes metadata.name (web rename
@@ -139,6 +143,8 @@ type StartHappyServerOptions = {
      */
     syncLinkPrOnRequest?: boolean;
     onChangeTitle?: (title: string) => void;
+    /** For runtimes that can invoke MCP directly without a native permission request. */
+    authorizeDisplayMedia?: AuthorizeDisplayMedia;
     /** Return true when the launcher takes responsibility for ordered delivery. */
     deferDisplayMedia?: (media: HapiDisplayedMedia) => boolean;
     /**
@@ -219,7 +225,8 @@ function createHapiMcpServer(
     workingDirectory: string | undefined,
     enabledTools: ReadonlySet<HapiMcpToolName>,
     onChangeTitle?: StartHappyServerOptions['onChangeTitle'],
-    deferDisplayMedia?: StartHappyServerOptions['deferDisplayMedia']
+    deferDisplayMedia?: StartHappyServerOptions['deferDisplayMedia'],
+    authorizeDisplayMedia?: AuthorizeDisplayMedia
 ): {
     mcp: McpServer
     setLinkPrVisible?: (enabled: boolean) => void
@@ -400,9 +407,15 @@ function createHapiMcpServer(
     async function displayInlineMedia(
         args: { path: string; title?: string },
         mediaKind: 'image' | 'video' | 'media',
-        toolName: 'display_image' | 'display_video' | 'display_media'
+        toolName: HapiDisplayedMedia['toolName'],
+        signal: AbortSignal
     ) {
+        if (authorizeDisplayMedia && !await authorizeDisplayMedia(toolName, args, signal)) {
+            throw new Error('File delivery was not approved');
+        }
+        signal.throwIfAborted();
         const bytes = await readBoundedRegularFile(args.path, maxInlineMediaBytes);
+        signal.throwIfAborted();
         const mimeType = mediaKind === 'video'
             ? detectVideoMimeType(bytes)
             : mediaKind === 'image'
@@ -563,11 +576,11 @@ function createHapiMcpServer(
         description: DISPLAY_IMAGE_TOOL_DESCRIPTION,
         title: 'Display Image',
         inputSchema: displayImageInputSchema,
-    }, async (args: { path: string; title?: string }) => {
+    }, async (args: { path: string; title?: string }, { signal }: { signal: AbortSignal }) => {
         logger.debug('[hapiMCP] Display image:', args.path);
 
         try {
-            const image = await displayInlineMedia(args, 'image', 'display_image');
+            const image = await displayInlineMedia(args, 'image', 'display_image', signal);
 
             return {
                 content: [
@@ -597,11 +610,11 @@ function createHapiMcpServer(
         description: DISPLAY_VIDEO_TOOL_DESCRIPTION,
         title: 'Display Video',
         inputSchema: displayVideoInputSchema,
-    }, async (args: { path: string; title?: string }) => {
+    }, async (args: { path: string; title?: string }, { signal }: { signal: AbortSignal }) => {
         logger.debug('[hapiMCP] Display video:', args.path);
 
         try {
-            const video = await displayInlineMedia(args, 'video', 'display_video');
+            const video = await displayInlineMedia(args, 'video', 'display_video', signal);
 
             return {
                 content: [
@@ -631,11 +644,11 @@ function createHapiMcpServer(
         description: DISPLAY_MEDIA_TOOL_DESCRIPTION,
         title: 'Display Media',
         inputSchema: displayMediaInputSchema,
-    }, async (args: { path: string; title?: string }) => {
+    }, async (args: { path: string; title?: string }, { signal }: { signal: AbortSignal }) => {
         logger.debug('[hapiMCP] Display media:', args.path);
 
         try {
-            const media = await displayInlineMedia(args, 'media', 'display_media');
+            const media = await displayInlineMedia(args, 'media', 'display_media', signal);
             return {
                 content: [{ type: 'text' as const, text: `Displayed media: ${media.fileName}` }],
                 isError: false,
@@ -990,7 +1003,8 @@ export async function startHappyServer(client: ApiSessionClient, options: StartH
             options.workingDirectory,
             enabledTools,
             options.onChangeTitle,
-            options.deferDisplayMedia
+            options.deferDisplayMedia,
+            options.authorizeDisplayMedia
         );
         if (setLinkPrVisible) {
             linkPrVisibilitySyncers.add(setLinkPrVisible);

@@ -478,7 +478,11 @@ the prompt is loaded by DSH through its own `skill` tool and catalog.
   servers are loaded natively from `~/.gemini/config/mcp_config.json` or
   workspace `.agents/mcp_config.json`, and over ACP HAPI attaches its own
   narrowed MCP bridge exposing self-session tools (`change_title`, `session_job`,
-  `skill_lookup`). System prompt instructions (`_meta.antigravity.systemPrompt.append`),
+  `skill_lookup`) and chat attachments (`display_image`, `display_video`,
+  `display_media`, up to 25 MiB each). HAPI asks for approval before reading
+  each attachment, even in `always-proceed`, because agy may skip native MCP
+  permission prompts. Attachments do not create public download URLs.
+  System prompt instructions (`_meta.antigravity.systemPrompt.append`),
   inline image prompts (`promptCapabilities.image` with `@path` fallback), and
   Antigravity manifest/plugin skill discovery are applied automatically when supported.
   [Google Antigravity](https://antigravity.google)
