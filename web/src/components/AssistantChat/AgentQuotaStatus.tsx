@@ -14,10 +14,10 @@ const DAY_MS = 24 * HOUR_MS
 
 const WINDOW_SHORT_LABELS: Record<string, string> = {
     '5h': '5h',
-    weekly: '7d'
+    weekly: '7d',
+    billing: 'Plan'
 }
 
-/** 5h then weekly windows; AGY reports separate windows per model group. */
 export function selectComposerQuotaBuckets(
     response: AgentQuotasResponse | undefined,
     agentFlavor: string | null | undefined

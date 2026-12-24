@@ -1,5 +1,5 @@
 ---
-description: "Track agent working time with hapi usage, token usage per session, and Claude, Codex and Antigravity plan quotas and rate limits."
+description: "Track agent working time with hapi usage, token usage per session, and Claude, Codex, Cursor and Antigravity plan quotas and rate limits."
 ---
 
 # Usage and quotas
@@ -82,6 +82,7 @@ On Android, open **Settings → Usage → CLI account quotas** and tap **Refresh
 |-------|--------|-------|
 | Claude Code | Reads the plan's 5-hour and 7-day windows on demand from Claude Code (the same data as its `/usage` command), plus `rate_limit` events observed during Claude turns | Expired login shows **Not signed in**. A custom endpoint or API key with no plan window shows **Custom endpoint / API key** |
 | Codex | Asks the Codex app-server for the account and its rate limits, plus rate-limit updates observed during Codex turns | Shows plan and credits; additional named limits appear as separate groups. API-key accounts without plan windows show **Custom endpoint / API key** |
+| Cursor | Reads current billing-cycle usage from the Dashboard service Cursor CLI uses, with the runner's existing Cursor login (`CURSOR_AUTH_TOKEN`, macOS keychain, or `auth.json`) | Shows the included pool plus Auto and API pools. Free plans, which report 0% with no included limit, show no pools. Logins kept only in the Linux keyring or Windows credential store show **Not signed in**; the card links to Cursor's usage dashboard |
 | Antigravity | Runs Antigravity's `/usage` command headlessly | Windows are grouped by model group |
 
 Other agents do not report account quotas. Agents that are not installed on a machine are hidden from the list.
@@ -94,7 +95,7 @@ In a web chat, a compact chip next to the context meter shows the current agent'
 
 - The chip turns amber at 20% remaining or less, and red at 5% or less.
 - It refreshes every 2 minutes and hides itself if a read fails rather than show stale numbers.
-- **Claude Code** and **Codex** show account-wide windows. **Antigravity** shows its 5-hour and weekly windows with model-group labels; tap the chip to see every group's bars and reset times.
+- **Claude Code** and **Codex** show account-wide windows. **Cursor** shows its billing-cycle pool as `Plan`. **Antigravity** shows its 5-hour and weekly windows with model-group labels; tap the chip to see every group's bars and reset times.
 - It needs a runner with quota support on the session's machine.
 
 ## Related

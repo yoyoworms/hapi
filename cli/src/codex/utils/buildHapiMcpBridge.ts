@@ -10,6 +10,7 @@ import { getHappyCliCommand } from '@/utils/spawnHappyCLI';
 import type { ApiSessionClient } from '@/api/apiSession';
 import { exportHapiSessionEnv } from '@/agent/hapiSessionEnv';
 import { isPeerToolsDisabled } from '@/modules/common/peerTools';
+import { isDisplayLinksToolName } from '@hapi/protocol';
 import type { CodexMcpServerConfig } from './codexMcpServers';
 import { isPeerCollaborationEnabled } from '@/modules/common/peerCollaboration';
 
@@ -51,6 +52,8 @@ export interface HapiMcpBridgeOptions {
     emitTitleSummary?: boolean;
     enableChangeTitle?: boolean;
     enableLinkPr?: boolean;
+    /** Cursor-only (#1516). Also inferred from skillLookup.flavor === 'cursor'. */
+    enableDisplayLinks?: boolean;
     onChangeTitle?: (title: string) => void;
     deferDisplayMedia?: (media: HapiDisplayedMedia) => boolean;
     authorizeDisplayMedia?: AuthorizeDisplayMedia;
@@ -94,6 +97,7 @@ export async function buildHapiMcpBridge(
         emitTitleSummary: options.emitTitleSummary,
         enableChangeTitle: options.enableChangeTitle,
         enableLinkPr: options.enableLinkPr,
+        enableDisplayLinks: options.enableDisplayLinks,
         onChangeTitle: options.onChangeTitle,
         deferDisplayMedia: options.deferDisplayMedia,
         authorizeDisplayMedia: options.authorizeDisplayMedia,
@@ -122,6 +126,16 @@ export async function buildHapiMcpBridge(
             };
         }
     }
+    // Cursor-only (#1516) — per-session tool name. Codex/Claude consume this
+    // tools map for native auto-approve. Cursor's ~/.cursor/mcp.json overlay
+    // ignores approval_mode, and ACP permission requests lack verified MCP
+    // server identity, so Cursor keeps prompting (do not trust ACP titles).
+    const displayLinksToolName = happyServer.toolNames.find((name) => isDisplayLinksToolName(name));
+    if (displayLinksToolName) {
+        tools[displayLinksToolName] = {
+            approval_mode: 'approve'
+        };
+    }
     if (options.enableChangeTitle !== false && enabledTools.has('change_title')) {
         tools.change_title = {
             approval_mode: 'approve'
@@ -140,6 +154,12 @@ export async function buildHapiMcpBridge(
     if (!isPeerToolsDisabled() && enabledTools.has('list_peers')
         && (options.enablePeerCollaboration ?? isPeerCollaborationEnabled())) {
         tools.list_peers = {
+            approval_mode: 'approve'
+        };
+    }
+    if (!isPeerToolsDisabled() && enabledTools.has('search_peers')
+        && (options.enablePeerCollaboration ?? isPeerCollaborationEnabled())) {
+        tools.search_peers = {
             approval_mode: 'approve'
         };
     }

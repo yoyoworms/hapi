@@ -79,7 +79,7 @@ export function useViewportHeight(): void {
             // metric as authoritative leaves the whole app permanently short.
             const viewportHeight = resolveVisualViewportHeight({
                 windowHeight: window.innerHeight,
-                viewportHeight: viewport.height,
+                viewportHeight: viewport.height * (viewport.scale || 1),
                 activeElement: document.activeElement,
             })
             if (viewportHeight !== null) {

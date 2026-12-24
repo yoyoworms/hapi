@@ -1,16 +1,15 @@
 import { buildSessionCitationSteerInstruction, SESSION_CITATION_DISABLED_STEER } from '@hapi/protocol/sessionCitation';
 import type { HapiMcpToolName } from '@/claude/utils/startHappyServer';
+import { isPeerCollaborationEnabled } from '@/modules/common/peerCollaboration';
 import { isPeerToolsDisabled } from '@/modules/common/peerTools';
 import { SKILL_LOOKUP_INSTRUCTION } from '@/modules/common/skillLookupInstruction';
 import { withSessionJobInstruction } from '@/modules/common/sessionJobInstruction';
 import { withSessionSummaryInstruction } from '@/modules/common/sessionSummaryInstruction';
 
 /**
- * Self-session HAPI MCP tools safe to auto-approve on Antigravity runtimes that can
- * invoke ACP-supplied MCP tools in default mode without requesting permission.
- * Excludes cross-session peer tools (`list_peers`, `ping_peer`, `inspect_peer`,
- * `spawn_peer`), metadata/external-ref mutations (`link_pr`), and arbitrary
- * local media readers (`display_*`).
+ * Self-session HAPI MCP tools HAPI auto-approves on Antigravity. Excludes
+ * cross-session peer tools, metadata/external-ref mutations (`link_pr`), and
+ * arbitrary local media readers (`display_*`).
  */
 export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
     'change_title',
@@ -19,10 +18,39 @@ export const AGY_SAFE_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
 ] as const;
 
 /** Media tools are exposed only with a HAPI-side, per-file approval before reading. */
-export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+export const AGY_SELF_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
     ...AGY_SAFE_HAPI_MCP_TOOLS,
     'display_image', 'display_video', 'display_media'
 ];
+
+/**
+ * HAPI MCP tools exposed on an agy ACP runtime that asks before ACP-supplied
+ * MCP calls. Peer tools are not auto-approved, so they follow the session's
+ * permission mode like any other agy tool.
+ */
+export const AGY_HAPI_MCP_TOOLS: readonly HapiMcpToolName[] = [
+    ...AGY_SELF_HAPI_MCP_TOOLS,
+    'list_peers',
+    'ping_peer',
+    'inspect_peer',
+    'spawn_peer'
+] as const;
+
+/**
+ * agy 1.5.2 ran ACP-supplied MCP calls without `session/request_permission`
+ * (google-antigravity/antigravity-cli#1450). The request, and a rejection
+ * that stops the call, are verified on agy 1.5.26, whose `agy acp` reports
+ * 1.5.27 in `agentInfo`. Older or unknown runtimes keep the self-session tools.
+ */
+export function agyHapiMcpToolsFor(agentVersion: string | null | undefined): readonly HapiMcpToolName[] {
+    const match = /^(\d+)\.(\d+)\.(\d+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$/.exec(agentVersion ?? '');
+    if (!match) return AGY_SELF_HAPI_MCP_TOOLS;
+    const [major, minor, patch] = [Number(match[1]), Number(match[2]), Number(match[3])];
+    // 1.5.27-beta sorts below 1.5.27.
+    const verified = major !== 1 ? major > 1 : minor !== 5 ? minor > 5 : patch > 27 || (patch === 27 && !match[4]);
+    return verified && isPeerCollaborationEnabled() && !isPeerToolsDisabled()
+        ? AGY_HAPI_MCP_TOOLS : AGY_SELF_HAPI_MCP_TOOLS;
+}
 
 const SESSION_CITATION_UNEXPOSED_STEER =
     'When the user cites another HAPI session as [title](/sessions/<id>), ' +

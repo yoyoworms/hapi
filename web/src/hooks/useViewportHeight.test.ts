@@ -1,4 +1,6 @@
+import { renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { useViewportHeight } from './useViewportHeight'
 
 /**
  * Unit tests for the useViewportHeight hook logic.
@@ -103,4 +105,32 @@ describe('useViewportHeight update logic', () => {
 
         scrollToSpy.mockRestore()
     })
+})
+
+it('does not treat pinch zoom as an open keyboard', async () => {
+    const viewport = Object.assign(new EventTarget(), { height: window.innerHeight / 2, scale: 2 })
+    vi.stubGlobal('visualViewport', viewport)
+    const editor = document.createElement('textarea')
+    document.body.appendChild(editor)
+    editor.focus()
+    const { unmount } = renderHook(() => useViewportHeight())
+    const appHeight = () => document.documentElement.style.getPropertyValue('--app-viewport-height')
+
+    const resize = () => new Promise<void>((resolve) => {
+        viewport.dispatchEvent(new Event('resize'))
+        window.requestAnimationFrame(() => resolve())
+    })
+    await resize()
+    expect(appHeight()).toBe('')
+
+    viewport.height = window.innerHeight / 4
+    await resize()
+    expect(appHeight()).toBe(`${window.innerHeight / 2}px`)
+
+    editor.blur()
+    await resize()
+    expect(appHeight()).toBe('')
+    editor.remove()
+    unmount()
+    vi.unstubAllGlobals()
 })
